@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from spandrel import ModelLoader, ImageModelDescriptor
 from comfy import model_management
@@ -8,7 +9,9 @@ from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
 import comfy.model_management
 import comfy.model_patcher
+import comfy.quant_ops
 import comfy.storage
+from comfy.ldm.modules.diffusionmodules.model import fused_norm_served
 
 try:
     from spandrel_extra_arches import EXTRA_REGISTRY
@@ -50,6 +53,54 @@ class UpscaleModelLoader(io.ComfyNode):
     load_model = execute  # TODO: remove
 
 
+class KitchenConv2d(torch.nn.Conv2d):
+    def _conv_forward(self, input, weight, bias):
+        out_size = input.shape[-2] * input.shape[-1] // (self.stride[0] * self.stride[1])
+        # below this size the kitchen declines narrow convs and runs them as a conv3d, slower than conv2d
+        if (input.dtype != torch.float16 or input.ndim != 4 or out_size < 128 * 128 or self.kernel_size == (1, 1) or self.groups != 1
+                or self.dilation != (1, 1) or self.padding_mode != "zeros" or isinstance(self.padding, str)):
+            return super()._conv_forward(input, weight, bias)
+
+        channels_last = input.is_contiguous(memory_format=torch.channels_last) and not input.is_contiguous()
+        pad_h, pad_w = self.padding
+        extra = -self.out_channels % 8  # the kernel writes multiples of 8 channels
+        input = torch.nn.functional.pad(input, (pad_w, pad_w, pad_h, pad_h)).contiguous(memory_format=torch.channels_last)
+        weight = torch.nn.functional.pad(weight, (0, 0, 0, 0, 0, 0, 0, extra))
+        if bias is not None:
+            bias = torch.nn.functional.pad(bias, (0, extra))
+        out = comfy.quant_ops.ck.fp16_conv3d(input.unsqueeze(2), weight.unsqueeze(2), bias, None, (1, *self.stride)).squeeze(2)
+        return out[:, :self.out_channels].contiguous(memory_format=torch.channels_last if channels_last else torch.contiguous_format)
+
+
+def kitchen_conv_wanted(upscale_model, device):
+    # torch's conv2d without MIOpen builds a column buffer per conv and is several times slower
+    return (torch.version.hip is not None and not torch.backends.cudnn.enabled and getattr(upscale_model, "supports_half", False)
+            and model_management.should_use_fp16(device) and fused_norm_served(device, torch.float16))
+
+
+@contextlib.contextmanager
+def fp16_kitchen_convs(model):
+    """Run model in fp16 with its convs on comfy-kitchen, then put the original weights back."""
+    convs = [m for m in model.modules() if type(m) is torch.nn.Conv2d]
+    originals = []
+    try:
+        for m in model.modules():
+            for tensors in (m._parameters, m._buffers):
+                for name, t in tensors.items():
+                    if t is not None and t.is_floating_point():
+                        half = t.detach().to(torch.float16)
+                        originals.append((tensors, name, t))
+                        tensors[name] = torch.nn.Parameter(half, requires_grad=False) if tensors is m._parameters else half
+        for m in convs:
+            m.__class__ = KitchenConv2d
+        yield
+    finally:
+        for m in convs:
+            m.__class__ = torch.nn.Conv2d
+        for tensors, name, t in originals:
+            tensors[name] = t
+
+
 class ImageUpscaleWithModel(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -87,18 +138,28 @@ class ImageUpscaleWithModel(io.ComfyNode):
 
         output_device = comfy.model_management.intermediate_device()
 
-        oom = True
-        while oom:
-            try:
-                steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
-                pbar = comfy.utils.ProgressBar(steps)
-                s = comfy.utils.tiled_scale(in_img, lambda a: upscale_model(a.float()), tile_x=tile, tile_y=tile, overlap=overlap, upscale_amount=upscale_model.scale, pbar=pbar, output_device=output_device)
-                oom = False
-            except Exception as e:
-                model_management.raise_non_oom(e)
-                tile //= 2
-                if tile < 128:
-                    raise e
+        dtype = torch.float32
+        memory_format = torch.preserve_format
+        convs = contextlib.nullcontext()
+        if kitchen_conv_wanted(upscale_model, device):
+            dtype = torch.float16
+            convs = fp16_kitchen_convs(upscale_model.model)
+            if upscale_model.architecture.id == "ESRGAN":  # nothing in it depends on the memory layout
+                memory_format = torch.channels_last
+
+        with convs:
+            oom = True
+            while oom:
+                try:
+                    steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
+                    pbar = comfy.utils.ProgressBar(steps)
+                    s = comfy.utils.tiled_scale(in_img, lambda a: upscale_model(a.to(dtype=dtype, memory_format=memory_format)), tile_x=tile, tile_y=tile, overlap=overlap, upscale_amount=upscale_model.scale, pbar=pbar, output_device=output_device)
+                    oom = False
+                except Exception as e:
+                    model_management.raise_non_oom(e)
+                    tile //= 2
+                    if tile < 128:
+                        raise e
 
         s = torch.clamp(s.movedim(-3,-1), min=0, max=1.0).to(comfy.model_management.intermediate_dtype())
 
