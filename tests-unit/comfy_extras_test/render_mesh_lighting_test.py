@@ -10,6 +10,11 @@ import pytest
 import torch
 from PIL import Image
 
+from comfy.cli_args import args as cli_args  # noqa: E402
+
+if not torch.cuda.is_available():
+    cli_args.cpu = True
+
 previous_server = sys.modules.get("server")
 sys.modules["server"] = MagicMock()
 import comfy_extras.nodes_images  # noqa: E402,F401
@@ -21,8 +26,10 @@ from comfy_extras.nodes_mesh_io import Get3DComponents  # noqa: E402
 from comfy_extras.nodes_mesh_postprocess import (  # noqa: E402
     ApplyTextureToMesh,
     RenderMesh,
+    _material_slot_surface,
     _process_mesh_batch,
     _render_mesh_surface,
+    _wrap_uv,
 )
 if previous_server is None:
     sys.modules.pop("server")
@@ -69,9 +76,9 @@ class GltfBuilder:
         self.gltf.setdefault("textures", []).append({"source": len(self.gltf["images"]) - 1})
         return len(self.gltf["textures"]) - 1
 
-    def quad_primitive(self, offset=(0.0, 0.0, 0.0), material=None, extra_attrs=None):
+    def quad_primitive(self, offset=(0.0, 0.0, 0.0), material=None, extra_attrs=None, uvs=QUAD_UVS):
         prim = {"attributes": {"POSITION": self.vec3(QUAD_POSITIONS + np.asarray(offset, np.float32)),
-                               "TEXCOORD_0": self.accessor(QUAD_UVS, "VEC2", 5126),
+                               "TEXCOORD_0": self.accessor(np.asarray(uvs, np.float32), "VEC2", 5126),
                                **(extra_attrs or {})},
                 "indices": self.accessor(QUAD_FACES, "SCALAR", 5123)}
         if material is not None:
@@ -225,7 +232,69 @@ class TestPosedPrimitives:
         np.testing.assert_array_equal(prim["faces"][0], QUAD_FACES[:3][::-1])
 
 
+def single_joint_skinned_glb(extra_attrs=None, inverse_bind_count=None) -> bytes:
+    b = GltfBuilder()
+    joints = np.zeros((4, 4), np.uint8)
+    weights = np.array([[1, 0, 0, 0]] * 4, np.float32)
+    attrs = {"JOINTS_0": b.accessor(joints, "VEC4", 5121), "WEIGHTS_0": b.accessor(weights, "VEC4", 5126)}
+    for name, (values, type_) in (extra_attrs or {}).items():
+        attrs[name] = b.accessor(np.asarray(values, np.float32), type_, 5126)
+    skin = {"joints": [0, 2]}
+    if inverse_bind_count is not None:
+        identity = np.tile(np.eye(4, dtype=np.float32).reshape(1, 16), (inverse_bind_count, 1))
+        skin["inverseBindMatrices"] = b.accessor(identity, "MAT4", 5126)
+    b.gltf.update({"scenes": [{"nodes": [0, 1, 2]}],
+                   "nodes": [{"name": "joint"}, {"mesh": 0, "skin": 0}, {"name": "unused joint"}],
+                   "meshes": [{"primitives": [b.quad_primitive(extra_attrs=attrs)]}], "skins": [skin]})
+    return b.glb()
+
+
+class TestPosedAttributes:
+    def test_extra_inverse_bind_matrices_are_ignored(self):
+        (posed,) = posed_positions(single_joint_skinned_glb(inverse_bind_count=3), None, 0.0)
+        np.testing.assert_allclose(posed["positions"], QUAD_POSITIONS, atol=1e-6)
+
+    def test_vertex_colour_alpha_is_kept(self):
+        rgba = [[0, 1, 0, 0.5]] * 4
+        (posed,) = posed_positions(single_joint_skinned_glb({"COLOR_0": (rgba, "VEC4")}), None, 0.0)
+        np.testing.assert_allclose(posed["colors"], rgba)
+
+    @pytest.mark.parametrize("node, normal, tangent", [
+        ({"rotation": z_rotation(90)}, [0, 0, 1], [0, 1, 0, 1]),
+        ({"rotation": [0.0, math.sin(math.pi / 4), 0.0, math.cos(math.pi / 4)]}, [1, 0, 0], [0, 0, -1, 1]),
+        ({"scale": [-1, 1, 1]}, [0, 0, 1], [-1, 0, 0, -1]),
+        ({"scale": [1, 1, 4]}, [0, 0, 1], [1, 0, 0, 1]),
+    ])
+    def test_normals_and_tangents_follow_the_node(self, node, normal, tangent):
+        b = GltfBuilder()
+        attrs = {"NORMAL": b.vec3([[0, 0, 1]] * 4),
+                 "TANGENT": b.accessor(np.array([[1, 0, 0, 1]] * 4, np.float32), "VEC4", 5126)}
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0, **node}],
+                       "meshes": [{"primitives": [b.quad_primitive(extra_attrs=attrs)]}]})
+        (posed,) = posed_positions(b.glb(), None, 0.0)
+        np.testing.assert_allclose(posed["normals"][0], normal, atol=1e-6)
+        np.testing.assert_allclose(posed["tangents"][0], tangent, atol=1e-6)
+
+    def test_skinned_normals_follow_the_bones(self):
+        b = GltfBuilder()
+        joints = np.array([[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]], np.uint8)
+        weights = np.array([[1, 0, 0, 0]] * 4, np.float32)
+        prim = b.quad_primitive(extra_attrs={"JOINTS_0": b.accessor(joints, "VEC4", 5121),
+                                             "WEIGHTS_0": b.accessor(weights, "VEC4", 5126),
+                                             "NORMAL": b.vec3([[1, 0, 0]] * 4)})
+        b.gltf.update({"scenes": [{"nodes": [0, 2]}],
+                       "nodes": [{"children": [1]}, {"rotation": z_rotation(90)}, {"mesh": 0, "skin": 0}],
+                       "meshes": [{"primitives": [prim]}], "skins": [{"joints": [0, 1]}]})
+        (posed,) = posed_positions(b.glb(), None, 0.0)
+        np.testing.assert_allclose(posed["normals"][:2], [[1, 0, 0]] * 2, atol=1e-6)
+        np.testing.assert_allclose(posed["normals"][2:], [[0, 1, 0]] * 2, atol=1e-6)
+
+
 class TestGet3DComponentsAnimation:
+    def test_skinned_files_keep_their_authored_normals(self):
+        mesh = get_mesh(single_joint_skinned_glb({"NORMAL": ([[0, 0, 1]] * 4, "VEC3")}))
+        np.testing.assert_allclose(mesh.normals[0].numpy(), [[0, 0, 1]] * 4, atol=1e-6)
+
     def test_animation_frame_poses_the_skinned_mesh(self):
         mesh = get_mesh(skinned_quad_glb(), [{"animation": {"clip": 0, "time": 1.0}}])
         np.testing.assert_allclose(mesh.vertices[0, 2:].numpy(), [[-1, 2, 0], [-1, 0, 0]], atol=1e-6)
@@ -305,6 +374,55 @@ class TestRenderMeshMaterials:
         mesh = get_mesh(rigid_animated_glb())
         args = (mesh, "texture", 4, mesh.vertices[0], mesh.faces[0].long(), None, None, None, None, None, "cpu")
         assert _render_mesh_surface(*args) is None
+
+
+class TestTextureAddressing:
+    @pytest.mark.parametrize("mode, expected", [
+        (10497, [0.25, 0.75, 0.0, 0.5]),
+        (33071, [1.0, 0.0, 0.0, 1.0]),
+        (33648, [0.75, 0.25, 0.0, 0.5]),
+    ])
+    def test_wrap_modes(self, mode, expected):
+        u = torch.tensor([1.25, -0.25, 0.0, 2.5])
+        uv = torch.stack([u, torch.zeros_like(u)], dim=-1)
+        assert _wrap_uv(uv, (mode, mode))[:, 0].tolist() == pytest.approx(expected)
+
+    @pytest.mark.parametrize("wrap, expected", [
+        ((10497, 10497), [1.0, 0.0, 0.0]),
+        ((33071, 33071), [0.0, 1.0, 0.0]),
+    ])
+    def test_slots_sample_with_their_sampler(self, wrap, expected):
+        texture = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
+        slot = {"texture": texture, "factor": torch.ones(3), "unlit": False, "wrap": wrap}
+        albedo, _, _ = _material_slot_surface([slot], torch.zeros(1, dtype=torch.long),
+                                              torch.tensor([[1.25, 0.5]]), "cpu")
+        assert albedo[0].tolist() == pytest.approx(expected, abs=1e-6)
+
+    def test_a_lit_texture_override_samples_the_uvs_of_the_unlit_render(self):
+        b = GltfBuilder()
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive(uvs=QUAD_UVS * 3.0)]}]})
+        mesh = get_mesh(b.glb())
+        override = torch.zeros((1, 2, 2, 3))
+        override[0, :, 0, 0] = 1.0
+        override[0, :, 1, 1] = 1.0
+        plain, _ = render(mesh, texture=override)
+        lit, _ = render(mesh, texture=override,
+                        light_info={"lights": [], "environment": {"color": "#ffffff", "intensity": math.pi}})
+        assert torch.allclose(plain, lit, atol=2e-2)
+
+
+class TestVertexColoursWithMaterials:
+    def test_material_slots_are_tinted_by_vertex_colours(self):
+        b = GltfBuilder()
+        b.gltf["materials"] = [{"pbrMetallicRoughness": {}}, {"name": "second", "pbrMetallicRoughness": {}}]
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [
+                           b.quad_primitive((-1, 0, 0), material=0, extra_attrs={"COLOR_0": b.vec3([[0, 1, 0]] * 4)}),
+                           b.quad_primitive((1, 0, 0), material=1, extra_attrs={"COLOR_0": b.vec3([[0, 1, 0]] * 4)})]}]})
+        image, _ = render(get_mesh(b.glb()), mode="auto")
+        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=2e-3)
+        assert image[RIGHT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=2e-3)
 
 
 class TestRenderMeshLighting:

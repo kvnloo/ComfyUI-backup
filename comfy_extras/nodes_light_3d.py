@@ -1,3 +1,4 @@
+import logging
 import math
 
 import torch
@@ -5,13 +6,15 @@ from typing_extensions import override
 
 import comfy.model_management
 from comfy_api.latest import ComfyExtension, IO
+from comfy_extras.nodes_camera import camera_list
 from comfy_extras.nodes_images import srgb_to_linear
 from comfy_extras.nodes_mesh_postprocess import (
     _any_hit_rays_bvh,
     _barycentric,
     _build_triangle_bvh,
-    _camera_basis,
     _closest_hit_rays_bvh,
+    _mesh_view_camera,
+    _view_rays,
 )
 
 LIGHT_TYPES = ("directional", "point", "spot")
@@ -156,6 +159,22 @@ def environment_contribution(environment, N, dev):
     ground = torch.tensor(environment["ground"], device=dev)
     up_mix = N[:, 1:2] * 0.5 + 0.5
     return (ground + (sky - ground) * up_mix) * environment["intensity"]
+
+
+def _render_light_camera(camera_info) -> dict:
+    """The camera Render Light renders from: the first camera of camera_info (one camera, or a list from Create
+    Camera Orbit) with a missing position, target or fov taken from the studio view, else the studio view."""
+    studio = {"position": dict(zip("xyz", _DEFAULT_EYE)), "target": dict(zip("xyz", _DEFAULT_TARGET)),
+              "fov": _DEFAULT_FOV, "zoom": 1.0, "cameraType": "perspective"}
+    cameras = camera_list(camera_info) if camera_info is not None else []
+    if len(cameras) > 1:
+        logging.warning("RenderLight: %d cameras connected; rendering the first. Connect a single camera, or use "
+                        "Render Mesh for one image per camera.", len(cameras))
+    if not cameras:
+        return studio
+    camera = cameras[0]
+    return {**camera, "position": camera.get("position") or studio["position"],
+            "target": camera.get("target") or studio["target"], "fov": camera.get("fov") or _DEFAULT_FOV}
 
 
 def _vogel_disk(n, dev):
@@ -335,22 +354,9 @@ class RenderLight(IO.ComfyNode):
         tri = verts[faces]
         bvh = _build_triangle_bvh(tri)
 
-        up_hint = torch.tensor([0.0, 1.0, 0.0], device=dev)
-        if camera_info is not None:
-            eye = torch.tensor(_vec3(camera_info.get("position"), _DEFAULT_EYE), device=dev)
-            target = torch.tensor(_vec3(camera_info.get("target"), _DEFAULT_TARGET), device=dev)
-            cam_fov = float(camera_info.get("fov", 0) or _DEFAULT_FOV)
-            cam_zoom = float(camera_info.get("zoom", 1.0) or 1.0)
-            fov_rad = 2.0 * math.atan(math.tan(math.radians(cam_fov) * 0.5) / cam_zoom)
-        else:
-            eye = torch.tensor(_DEFAULT_EYE, device=dev)
-            target = torch.tensor(_DEFAULT_TARGET, device=dev)
-            fov_rad = math.radians(_DEFAULT_FOV)
-        f, r, u = _camera_basis(eye, target, up_hint)
-
+        eye, f, r, u, fov_rad, ortho_half = _mesh_view_camera(_render_light_camera(camera_info), dev)
         H, W = int(height), int(width)
-        tn = math.tan(0.5 * fov_rad)
-        aspect = W / H
+        origins, directions = _view_rays(eye, f, r, u, fov_rad, H, W, ortho_half)
         out_dev = comfy.model_management.intermediate_device()
         free = comfy.model_management.get_free_memory(dev)
         ray_chunk = int(min(1 << 22, max(1 << 20, (free * 0.25) / 400)))
@@ -361,12 +367,7 @@ class RenderLight(IO.ComfyNode):
         for s in range(0, H * W, ray_chunk):
             comfy.model_management.throw_exception_if_processing_interrupted()
             e = min(s + ray_chunk, H * W)
-            idx = torch.arange(s, e, device=dev)
-            gy = 1.0 - ((idx // W).float() + 0.5) / H * 2.0
-            gx = ((idx % W).float() + 0.5) / W * 2.0 - 1.0
-            d = torch.nn.functional.normalize(
-                r * (gx * tn * aspect)[:, None] + u * (gy * tn)[:, None] + f, dim=-1, eps=1e-6)
-            o = eye[None, :].expand(e - s, 3)
+            o, d = origins[s:e], directions[s:e]
             t_hit, face, hit = _closest_hit_rays_bvh(o, d, tri, bvh, tmin=1e-5, tmax=1e30)
             if not bool(hit.any()):
                 continue

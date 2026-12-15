@@ -11,6 +11,7 @@ from comfy_extras.mesh3d.postprocess.qem_decimate import QEMConfig, qem_simplify
 from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc, _point_tri_closest
 from comfy_extras.nodes_save_3d import get_mesh_batch_item, pack_variable_mesh_batch
 from comfy_extras.nodes_camera import camera_list, _xyz
+from comfy_extras.nodes_images import srgb_to_linear
 from comfy_extras.mesh3d.uv_unwrap import mesh as _uv_mesh
 from comfy_extras.mesh3d.uv_unwrap import segment as _uv_seg
 from comfy_extras.mesh3d.uv_unwrap import parameterize as _uv_param
@@ -1874,12 +1875,31 @@ RENDER_MESH_SHADOW_SAMPLES = 16
 RENDER_MESH_CLAY_SRGB = 0.72
 
 
-def _factor_times_texture(factor, texture, uv, count, dev):
-    """Linear factor times an sRGB texture sampled at uv (wrapped as glTF REPEAT), [count, 3]."""
-    from comfy_extras.nodes_images import srgb_to_linear
+GLTF_CLAMP_TO_EDGE = 33071
+GLTF_MIRRORED_REPEAT = 33648
+
+
+def _wrap_uv(uv, wrap):
+    """uv addressed per axis by glTF sampler wrap modes (wrapS, wrapT): REPEAT, CLAMP_TO_EDGE, MIRRORED_REPEAT."""
+    axes = []
+    for axis, mode in enumerate(wrap):
+        c = uv[:, axis]
+        if mode == GLTF_CLAMP_TO_EDGE:
+            c = c.clamp(0.0, 1.0)
+        elif mode == GLTF_MIRRORED_REPEAT:
+            c = 1.0 - (torch.remainder(c, 2.0) - 1.0).abs()
+        else:
+            c = c - torch.floor(c)
+        axes.append(c)
+    return torch.stack(axes, dim=-1)
+
+
+def _factor_times_texture(factor, texture, uv, count, dev, wrap=None):
+    """Linear factor times an sRGB texture sampled at uv, addressed by the sampler `wrap` modes when given,
+    [count, 3]."""
     color = torch.as_tensor(factor, dtype=torch.float32, device=dev)[:3].expand(count, 3)
     if texture is not None and uv is not None:
-        texel = _sample_image01(texture.to(dev).float()[..., :3], uv - torch.floor(uv))
+        texel = _sample_image01(texture.to(dev).float()[..., :3], _wrap_uv(uv, wrap) if wrap else uv)
         color = color * srgb_to_linear(texel)
     return color
 
@@ -1896,11 +1916,13 @@ def _material_slot_surface(slots, slot_ids, uv, dev):
             continue
         count = int(sel.sum())
         slot_uv = uv[sel] if uv is not None else None
-        albedo[sel] = _factor_times_texture(slot["factor"], slot["texture"], slot_uv, count, dev)
+        albedo[sel] = _factor_times_texture(slot["factor"], slot["texture"], slot_uv, count, dev,
+                                            slot.get("wrap", (10497, 10497)))
         emissive_factor = torch.as_tensor(slot.get("emissive_factor", (0.0, 0.0, 0.0)), dtype=torch.float32)
         if bool(emissive_factor.any()):
             emission[sel] = _factor_times_texture(emissive_factor * float(slot.get("emissive_strength", 1.0)),
-                                                  slot.get("emissive"), slot_uv, count, dev)
+                                                  slot.get("emissive"), slot_uv, count, dev,
+                                                  slot.get("emissive_wrap", (10497, 10497)))
         unlit[sel] = bool(slot["unlit"])
     return albedo, unlit, emission
 
@@ -1910,7 +1932,6 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
     the single-texture / vertex-colour / clay paths of _render_view. Lighting follows the three.js shaders the
     viewer draws with (BRDF_Lambert, getDistanceAttenuation, getSpotAttenuation, hemisphere irradiance), with
     the emitted radiance added after lighting as in three.js (outgoingLight = diffuse + totalEmissiveRadiance)."""
-    from comfy_extras.nodes_images import srgb_to_linear
     from comfy_extras.nodes_light_3d import (
         _light_contribution, _normalize_light, environment_contribution, light_info_lights, linear_to_srgb,
         normalize_environment)
@@ -1925,6 +1946,8 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
         return None
 
     uv = mesh.uvs[0, :n] if mesh.uvs is not None and mesh.uvs.ndim == 3 else mesh.uvs
+    if uv is not None and texture is not None:
+        uv = torch.from_numpy(_normalize_uvs_to_unit(uv[:n].cpu().numpy()))
     uv = uv[:n].to(dev).float() if uv is not None else None
     face_slots = slot_ids.reshape(-1, slot_ids.shape[-1])[0].to(dev) if use_slots else None
     tex = (texture.clamp(0.0, 1.0) if texture is not None else mesh.texture)
@@ -1938,21 +1961,30 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
     emissive_map = mesh.emissive[0] if getattr(mesh, "emissive", None) is not None and texture is None else None
     mesh_unlit = bool(getattr(mesh, "unlit", False))
 
+    vertex_rgb = ((vertex_colors[0] if vertex_colors.ndim == 3 else vertex_colors)[:n, :3].to(dev).float()
+                  .clamp(0.0, 1.0) if vertex_colors is not None else None)
+
+    def times_vertex_colors(albedo, fh, bary):
+        if vertex_rgb is None:
+            return albedo
+        return albedo * (bary[:, :, None] * vertex_rgb[lf[fh]]).sum(1)
+
     def base_surface(fh, bary):
         count = fh.shape[0]
         none = torch.zeros((count, 3), device=dev)
         unlit = torch.full((count,), mesh_unlit, dtype=torch.bool, device=dev)
         uvh = (bary[:, :, None] * uv[lf[fh]]).sum(1) if uv is not None else None
         if use_slots:
-            return _material_slot_surface(slots, face_slots[fh], uvh, dev)
+            albedo, slot_unlit, emission = _material_slot_surface(slots, face_slots[fh], uvh, dev)
+            return times_vertex_colors(albedo, fh, bary), slot_unlit, emission
         if resolved == "texture" and ((tex is not None and uv is not None) or own_material):
             emission = (_factor_times_texture(emissive_factor, emissive_map, uvh, count, dev)
                         if bool(emissive_factor.any()) else none)
             base_map = tex[0] if tex is not None and uv is not None else None
-            return _factor_times_texture(base_factor, base_map, uvh, count, dev), unlit, emission
-        if resolved == "vertex colors" and vertex_colors is not None:
-            vc = (vertex_colors[0] if vertex_colors.ndim == 3 else vertex_colors)[:n, :3].to(dev).float()
-            return (bary[:, :, None] * vc[lf[fh]]).sum(1).clamp(0.0, 1.0), unlit, none
+            albedo = _factor_times_texture(base_factor, base_map, uvh, count, dev)
+            return (times_vertex_colors(albedo, fh, bary) if own_material else albedo), unlit, emission
+        if resolved == "vertex colors" and vertex_rgb is not None:
+            return (bary[:, :, None] * vertex_rgb[lf[fh]]).sum(1), unlit, none
         clay = srgb_to_linear(torch.full((3,), RENDER_MESH_CLAY_SRGB, device=dev))
         return clay.expand(count, 3), torch.zeros_like(unlit), none
 

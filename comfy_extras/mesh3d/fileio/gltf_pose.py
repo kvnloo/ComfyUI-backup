@@ -136,7 +136,7 @@ def _skin_matrices(gltf, buffers, skin, posed_world):
     joints = skin["joints"]
     if "inverseBindMatrices" in skin:
         ibm = to_float(*read_accessor(gltf, buffers, skin["inverseBindMatrices"])).astype(np.float64)
-        ibm = ibm.reshape(-1, 4, 4).transpose(0, 2, 1)
+        ibm = ibm.reshape(-1, 4, 4).transpose(0, 2, 1)[:len(joints)]
     else:
         ibm = np.tile(np.eye(4), (len(joints), 1, 1))
     joint_world = np.stack([posed_world.get(j, np.eye(4)) for j in joints])
@@ -144,9 +144,44 @@ def _skin_matrices(gltf, buffers, skin, posed_world):
 
 
 def _skin(positions, joints, weights, matrices):
+    """Per-vertex blended skin matrices and the skinned positions."""
     weights = weights / np.maximum(weights.sum(axis=1, keepdims=True), 1e-8)
     blended = (weights[:, :, None, None] * matrices[joints]).sum(axis=1)
-    return np.einsum("nij,nj->ni", blended[:, :3, :3], positions) + blended[:, :3, 3]
+    return blended, np.einsum("nij,nj->ni", blended[:, :3, :3], positions) + blended[:, :3, 3]
+
+
+def _unit(vectors):
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+
+
+def _skin_directions(blended, normals, tangents):
+    """Normals and tangents through the skin matrices, as three.js skinnormal_vertex does."""
+    linear = blended[:, :3, :3]
+    normals = _unit(np.einsum("nij,nj->ni", linear, normals)).astype(np.float32) if normals is not None else None
+    if tangents is not None:
+        xyz = _unit(np.einsum("nij,nj->ni", linear, tangents[:, :3]))
+        tangents = np.concatenate([xyz, tangents[:, 3:4]], axis=1).astype(np.float32)
+    return normals, tangents
+
+
+def _transform_directions(matrix, normals, tangents):
+    """Normals through the inverse transpose of a node matrix, tangents through the matrix; a mirroring matrix
+    flips the tangent handedness so the bitangent keeps its side."""
+    linear = matrix[:3, :3]
+    if normals is not None:
+        normals = _unit(normals @ np.linalg.inv(linear)).astype(np.float32)
+    if tangents is not None:
+        sign = -1.0 if np.linalg.det(linear) < 0.0 else 1.0
+        xyz = _unit(tangents[:, :3] @ linear.T)
+        tangents = np.concatenate([xyz, tangents[:, 3:4] * sign], axis=1).astype(np.float32)
+    return normals, tangents
+
+
+def _direction_attribute(gltf, buffers, attrs, name, n_verts, width):
+    if name not in attrs:
+        return None
+    values = to_float(*read_accessor(gltf, buffers, attrs[name])).astype(np.float64)
+    return values[:n_verts, :width] if values.shape[0] >= n_verts and values.shape[1] >= width else None
 
 
 def _skin_attributes(gltf, buffers, attrs, n_verts):
@@ -179,10 +214,12 @@ def _primitive(gltf, buffers, prim, positions, warn):
         arr, normalized = read_accessor(gltf, buffers, attrs["COLOR_0"])
         arr = to_float(arr, normalized or arr.dtype != np.float32)
         if arr.shape[0] >= n_verts:
-            colors = np.clip(arr[:n_verts, :3], 0.0, 1.0)
+            colors = np.clip(arr[:n_verts], 0.0, 1.0)
     if prim.get("targets"):
         warn("morph", "morph targets ignored; base geometry rendered")
-    return {"faces": faces, "uvs": uvs, "colors": colors, "material": prim.get("material")}
+    return {"faces": faces, "uvs": uvs, "colors": colors, "material": prim.get("material"),
+            "normals": _direction_attribute(gltf, buffers, attrs, "NORMAL", n_verts, 3),
+            "tangents": _direction_attribute(gltf, buffers, attrs, "TANGENT", n_verts, 4)}
 
 
 def load_posed_primitives(gltf: dict, buffers: list[bytes], clip_index: int | None, t: float, warn) -> list[dict]:
@@ -221,7 +258,10 @@ def load_posed_primitives(gltf: dict, buffers: list[bytes], clip_index: int | No
                 continue
             skin_attrs = _skin_attributes(gltf, buffers, attrs, rest.shape[0]) if skin_matrices is not None else None
             if skin_attrs is not None:
-                prims.append({**base, "positions": _skin(rest, *skin_attrs, skin_matrices).astype(np.float32)})
+                blended, positions = _skin(rest, *skin_attrs, skin_matrices)
+                normals, tangents = _skin_directions(blended, base["normals"], base["tangents"])
+                prims.append({**base, "positions": positions.astype(np.float32), "normals": normals,
+                              "tangents": tangents})
                 continue
             for matrix in (instances or [np.eye(4)]):
                 m = world @ matrix
@@ -229,17 +269,32 @@ def load_posed_primitives(gltf: dict, buffers: list[bytes], clip_index: int | No
                 if np.linalg.det(m[:3, :3]) < 0.0:
                     faces = np.ascontiguousarray(faces[:, ::-1])
                 positions = (rest @ m[:3, :3].T + m[:3, 3]).astype(np.float32)
-                prims.append({**base, "faces": faces, "positions": positions})
+                normals, tangents = _transform_directions(m, base["normals"], base["tangents"])
+                prims.append({**base, "faces": faces, "positions": positions, "normals": normals,
+                              "tangents": tangents})
     return prims
+
+
+WRAP_REPEAT = 10497
+
+
+def texture_wrap(gltf: dict, tex_info) -> tuple[int, int]:
+    """(wrapS, wrapT) of a texture's glTF sampler; REPEAT when unset, as the spec and three.js default."""
+    if tex_info is None:
+        return WRAP_REPEAT, WRAP_REPEAT
+    sampler_index = gltf["textures"][tex_info["index"]].get("sampler")
+    sampler = gltf.get("samplers", [])[sampler_index] if sampler_index is not None else {}
+    return int(sampler.get("wrapS", WRAP_REPEAT)), int(sampler.get("wrapT", WRAP_REPEAT))
 
 
 def surface_material(gltf: dict, buffers: list[bytes], base_dir: str | None, material_index, warn) -> dict:
     """The parts of a glTF material the renderer uses, as three.js GLTFLoader reads them: sRGB base color and
-    emissive textures, linear base color and emissive factors (emissive defaults to black), the
-    KHR_materials_emissive_strength multiplier and the KHR_materials_unlit flag."""
+    emissive textures with their sampler wrap modes, linear base color and emissive factors (emissive defaults to
+    black), the KHR_materials_emissive_strength multiplier and the KHR_materials_unlit flag."""
     if material_index is None:
         return {"texture": None, "factor": np.ones(3, np.float32), "unlit": False,
-                "emissive": None, "emissive_factor": np.zeros(3, np.float32), "emissive_strength": 1.0}
+                "emissive": None, "emissive_factor": np.zeros(3, np.float32), "emissive_strength": 1.0,
+                "wrap": (WRAP_REPEAT, WRAP_REPEAT), "emissive_wrap": (WRAP_REPEAT, WRAP_REPEAT)}
     mat = gltf["materials"][material_index]
     pbr = mat.get("pbrMetallicRoughness", {})
     extensions = mat.get("extensions", {})
@@ -253,4 +308,6 @@ def surface_material(gltf: dict, buffers: list[bytes], base_dir: str | None, mat
         "emissive": emissive,
         "emissive_factor": np.asarray(mat.get("emissiveFactor", (0.0, 0.0, 0.0))[:3], np.float32),
         "emissive_strength": float(extensions.get("KHR_materials_emissive_strength", {}).get("emissiveStrength", 1.0)),
+        "wrap": texture_wrap(gltf, pbr.get("baseColorTexture")),
+        "emissive_wrap": texture_wrap(gltf, mat.get("emissiveTexture")),
     }

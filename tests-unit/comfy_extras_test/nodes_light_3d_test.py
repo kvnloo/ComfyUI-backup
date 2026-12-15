@@ -3,6 +3,11 @@ import pytest
 import torch
 from unittest.mock import MagicMock, patch
 
+from comfy.cli_args import args as cli_args
+
+if not torch.cuda.is_available():
+    cli_args.cpu = True
+
 with patch.dict("sys.modules", {"server": MagicMock()}):
     import comfy.model_management
     from comfy_extras import nodes_light_3d
@@ -181,6 +186,25 @@ class TestNormalizeLight:
     def test_spot_cones_are_clamped_like_create_light_info(self, inner, outer, expected):
         light = _normalize_light({"type": "spot", "innerConeAngle": inner, "outerConeAngle": outer})
         assert (light["inner_cone"], light["outer_cone"]) == expected
+
+
+class TestRenderLightCamera:
+    SIDE = {"position": {"x": 0, "y": 0, "z": 6}, "target": {"x": 0, "y": 0, "z": 0}, "fov": 35, "zoom": 1.0}
+
+    @staticmethod
+    def _render(camera_info):
+        return RenderLight.execute(light_info={"lights": [directional()]}, width=64, height=64, ambient=0.2,
+                                   camera_info=camera_info).result[0]
+
+    def test_a_camera_list_renders_its_first_camera(self):
+        other = {**self.SIDE, "position": {"x": 6, "y": 0, "z": 0}}
+        assert torch.equal(self._render([self.SIDE, other]), self._render(self.SIDE))
+
+    def test_orthographic_framing_does_not_depend_on_distance(self):
+        far = {"position": {"x": 0, "y": 0, "z": 12}}
+        ortho = {**self.SIDE, "cameraType": "orthographic", "frustum": {"top": 2.0, "bottom": -2.0}}
+        assert torch.allclose(self._render(ortho), self._render({**ortho, **far}), atol=1e-3)
+        assert not torch.allclose(self._render(self.SIDE), self._render({**self.SIDE, **far}), atol=1e-3)
 
 
 class TestRenderLight:

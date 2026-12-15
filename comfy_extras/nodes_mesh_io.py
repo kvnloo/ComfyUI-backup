@@ -95,6 +95,8 @@ def _material_slots(gltf, buffers, base_dir, prims, warn):
                 "emissive": torch.from_numpy(material["emissive"]) if material["emissive"] is not None else None,
                 "emissive_factor": torch.from_numpy(material["emissive_factor"]),
                 "emissive_strength": material["emissive_strength"],
+                "wrap": material["wrap"],
+                "emissive_wrap": material["emissive_wrap"],
             })
         face_ids.append(np.full(prim["faces"].shape[0], slot_of[key], np.int64))
     return np.concatenate(face_ids), slots
@@ -157,8 +159,7 @@ class Get3DComponents(IO.ComfyNode):
             gltf, buffers, prims = gltf_read.load_gltf(data, base_dir, warn_once)
             clip, t = _animation_frame(model_3d_info, len(gltf.get("animations", [])))
             if clip is not None or any("skin" in node for node in gltf.get("nodes", [])):
-                prims = [{**p, "normals": None, "tangents": None}
-                         for p in gltf_pose.load_posed_primitives(gltf, buffers, clip, t, warn_once)]
+                prims = gltf_pose.load_posed_primitives(gltf, buffers, clip, t, warn_once)
             if not prims:
                 raise ValueError("Get3DComponents: no triangle geometry found in the glTF scene")
             material_indices = [p["material"] for p in prims if p["material"] is not None]

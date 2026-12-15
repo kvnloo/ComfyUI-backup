@@ -81,7 +81,8 @@ class MESH:
         self.emissive = emissive             # emissive map: (B, H, W, 3)
         # Every material of a multi-material model, for renderers: face_material_ids (B, M) indexes
         # material_slots, each {"texture": (H, W, 3) sRGB or None, "factor": (3,) linear, "unlit": bool,
-        # "emissive": (H, W, 3) sRGB or None, "emissive_factor": (3,) linear, "emissive_strength": float}.
+        # "emissive": (H, W, 3) sRGB or None, "emissive_factor": (3,) linear, "emissive_strength": float,
+        # "wrap" / "emissive_wrap": glTF sampler (wrapS, wrapT)}.
         # Nodes that rebuild faces or replace the texture set both to None.
         self.face_material_ids = face_material_ids
         self.material_slots = material_slots
