@@ -832,6 +832,7 @@ class Load3DModelInfo(ComfyTypeIO):
         position: dict[str, float | int]  # scene units
         quaternion: dict[str, float | int]  # normalized, dimensionless; world rotation
         scale: dict[str, float | int]  # dimensionless multiplier
+        animation: NotRequired[dict[str, float | int]]  # {clip: index into the file's animations, time: seconds}
 
     Type = list[Model3DTransform]
 

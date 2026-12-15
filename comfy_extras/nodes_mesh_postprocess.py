@@ -985,11 +985,12 @@ def _view_rays(eye, f, r, u, fov, H, W, ortho_half=None):
 
 
 def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_chunk=1 << 22,
-                 vertex_colors=None, vertex_normals=None, render_normal=None, ortho_half=None):
+                 vertex_colors=None, vertex_normals=None, render_normal=None, ortho_half=None, surface=None):
     """Ray-cast render: each pixel shows its nearest-hit triangle. With `render_normal` [3,3], the normal in that
     basis (rows = output x, y, z) encoded n * 0.5 + 0.5: smooth `vertex_normals` if given, else the face normal
     facing the camera. Otherwise `texture_hwc` via interpolated UVs, else `vertex_colors`, else clay shaded by
-    facing angle. Returns (img, hit_mask, depth)."""
+    facing angle. A `surface(face, bary, ray_dir)` callable, when given, colours the hits instead.
+    Returns (img, hit_mask, depth)."""
     dev = tri.device
     o, d = _view_rays(eye, f, r, u, fov, H, W, ortho_half)
     img = torch.zeros((H * W, 3), device=dev)
@@ -1003,7 +1004,9 @@ def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_
             P = o[s:e][hit] + t_hit[hit, None] * d[s:e][hit]
             bary = _barycentric(P, tri[fh])
             local = torch.zeros((e - s, 3), device=dev)
-            if render_normal is not None:
+            if surface is not None:
+                local[hit] = surface(fh, bary, d[s:e][hit])
+            elif render_normal is not None:
                 if vertex_normals is not None:
                     nrm = torch.nn.functional.normalize(
                         (bary[:, :, None] * vertex_normals[faces[fh]]).sum(1), dim=-1, eps=1e-6)
@@ -1625,6 +1628,8 @@ class ApplyTextureToMesh(IO.ComfyNode):
         out_mesh = copy.copy(mesh)
         out_mesh.uvs = new_uvs
         out_mesh.texture = base_color.float().clamp(0.0, 1.0).cpu()
+        out_mesh.face_material_ids = None
+        out_mesh.material_slots = None
         if normal_map is not None:
             # Recompute tangents (shared helper, same normalized UVs → same basis as the bake)
             # and export the smooth normals the TBN was built on — without a NORMAL attribute the
@@ -1865,6 +1870,98 @@ def _mesh_view_camera(camera_info, dev):
     return eye, f, r, u, 2.0 * math.atan(half_tan), ortho_half
 
 
+RENDER_MESH_SHADOW_SAMPLES = 16
+RENDER_MESH_CLAY_SRGB = 0.72
+
+
+def _material_slot_albedo(slots, slot_ids, uv, dev):
+    """Linear base colour per hit from each hit face's material slot; uv wraps as glTF REPEAT does."""
+    from comfy_extras.nodes_images import srgb_to_linear
+    albedo = torch.ones((slot_ids.shape[0], 3), device=dev)
+    unlit = torch.zeros(slot_ids.shape[0], dtype=torch.bool, device=dev)
+    for index, slot in enumerate(slots):
+        sel = slot_ids == index
+        if not bool(sel.any()):
+            continue
+        color = slot["factor"].to(dev).float()[:3].expand(int(sel.sum()), 3)
+        if slot["texture"] is not None and uv is not None:
+            texel = _sample_image01(slot["texture"].to(dev).float()[..., :3], uv[sel] - torch.floor(uv[sel]))
+            color = color * srgb_to_linear(texel)
+        albedo[sel] = color
+        unlit[sel] = bool(slot["unlit"])
+    return albedo, unlit
+
+
+def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, texture, light_info, dev):
+    """RenderMesh's per-hit colouring when the mesh has several materials or light_info is connected; None keeps
+    the single-texture / vertex-colour / clay paths of _render_view. Lighting follows the three.js shaders the
+    viewer draws with (BRDF_Lambert, getDistanceAttenuation, getSpotAttenuation, hemisphere irradiance)."""
+    from comfy_extras.nodes_images import srgb_to_linear
+    from comfy_extras.nodes_light_3d import (
+        _light_contribution, _normalize_light, environment_contribution, light_info_lights, linear_to_srgb,
+        normalize_environment)
+
+    if resolved not in ("texture", "vertex colors", "solid"):
+        return None
+    slot_ids = getattr(mesh, "face_material_ids", None)
+    slots = getattr(mesh, "material_slots", None)
+    use_slots = (resolved == "texture" and texture is None and slots and slot_ids is not None
+                 and slot_ids.shape[-1] == lf.shape[0])
+    if light_info is None and not use_slots:
+        return None
+
+    uv = mesh.uvs[0, :n] if mesh.uvs is not None and mesh.uvs.ndim == 3 else mesh.uvs
+    uv = uv[:n].to(dev).float() if uv is not None else None
+    face_slots = slot_ids.reshape(-1, slot_ids.shape[-1])[0].to(dev) if use_slots else None
+    tex = (texture.clamp(0.0, 1.0) if texture is not None else mesh.texture)
+    vertex_colors = getattr(mesh, "vertex_colors", None)
+
+    def base_albedo(fh, bary):
+        if use_slots:
+            uvh = (bary[:, :, None] * uv[lf[fh]]).sum(1) if uv is not None else None
+            return _material_slot_albedo(slots, face_slots[fh], uvh, dev)
+        unlit = torch.zeros(fh.shape[0], dtype=torch.bool, device=dev)
+        if resolved == "texture" and tex is not None and uv is not None:
+            uvh = (bary[:, :, None] * uv[lf[fh]]).sum(1)
+            return srgb_to_linear(_sample_image01(tex[0].to(dev).float(), uvh)[:, :3]), unlit
+        if resolved == "vertex colors" and vertex_colors is not None:
+            vc = (vertex_colors[0] if vertex_colors.ndim == 3 else vertex_colors)[:n, :3].to(dev).float()
+            return (bary[:, :, None] * vc[lf[fh]]).sum(1).clamp(0.0, 1.0), unlit
+        clay = srgb_to_linear(torch.full((3,), RENDER_MESH_CLAY_SRGB, device=dev))
+        return clay.expand(fh.shape[0], 3), unlit
+
+    if light_info is None:
+        def surface(fh, bary, ray_dir):
+            albedo, _ = base_albedo(fh, bary)
+            return linear_to_srgb(albedo)
+        return surface
+
+    lights = [_normalize_light(light) for light in light_info_lights(light_info)]
+    environment = normalize_environment(light_info.get("environment"))
+    normals = getattr(mesh, "normals", None)
+    if normals is not None:
+        vnorms = (normals[0] if normals.ndim == 3 else normals)[:n].to(dev).float()
+        if model_transform is not None:
+            vnorms = _apply_model_transform(vnorms, model_transform, is_normal=True)
+    else:
+        vnorms = torch.from_numpy(_smooth_vertex_normals(lv.cpu().numpy().astype(np.float32),
+                                                         lf.cpu().numpy().astype(np.int64), weld=False)).to(dev)
+
+    def surface(fh, bary, ray_dir):
+        albedo, unlit = base_albedo(fh, bary)
+        point = (bary[:, :, None] * tri[fh]).sum(1)
+        normal = torch.nn.functional.normalize((bary[:, :, None] * vnorms[lf[fh]]).sum(1), dim=-1, eps=1e-6)
+        normal = torch.where((normal * ray_dir).sum(-1, keepdim=True) > 0.0, -normal, normal)
+        irradiance = environment_contribution(environment, normal, dev)
+        for light in lights:
+            comfy.model_management.throw_exception_if_processing_interrupted()
+            irradiance = irradiance + _light_contribution(light, point, normal, tri, bvh, dev,
+                                                          RENDER_MESH_SHADOW_SAMPLES)
+        lit = torch.where(unlit[:, None], albedo, albedo * irradiance / math.pi)
+        return linear_to_srgb(lit)
+    return surface
+
+
 class RenderMesh(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -1895,12 +1992,18 @@ class RenderMesh(IO.ComfyNode):
                 IO.Image.Input("texture", optional=True,
                                tooltip="Shown instead of the mesh's own texture, e.g. a Bake Texture From Views output "
                                        "without Apply Texture to Mesh."),
+                IO.Load3DLightInfo.Input("light_info", optional=True,
+                                         tooltip="Lights from Load 3D (Advanced) or Create Light Info. When connected, "
+                                                 "texture, vertex colors and solid modes are lit (Lambert shading, "
+                                                 "shadows, environment) as in the three.js viewer; without it they "
+                                                 "show the colours as-is."),
             ],
             outputs=[IO.Image.Output(display_name="image"), IO.Mask.Output(display_name="mask")],
         )
 
     @classmethod
-    def execute(cls, mesh, mode, width, height, background, model_3d_info=None, camera_info=None, texture=None):
+    def execute(cls, mesh, mode, width, height, background, model_3d_info=None, camera_info=None, texture=None,
+                light_info=None):
         if int(mesh.vertices.shape[0]) > 1:
             logging.warning("RenderMesh: one item per batch only; using the first of %d.", int(mesh.vertices.shape[0]))
         dev = comfy.model_management.get_torch_device()
@@ -1923,9 +2026,10 @@ class RenderMesh(IO.ComfyNode):
             tex = texture.clamp(0.0, 1.0)
         have_tex = tex is not None and uvs is not None
         have_vc = getattr(mesh, "vertex_colors", None) is not None
+        have_slots = texture is None and bool(getattr(mesh, "material_slots", None))
         resolved = mode
         if resolved == "auto":
-            resolved = "texture" if have_tex else ("vertex colors" if have_vc else "solid")
+            resolved = "texture" if have_tex or have_slots else ("vertex colors" if have_vc else "solid")
 
         uv = texture_hwc = vcols = vnorms = None
         render_normal = None
@@ -1945,6 +2049,7 @@ class RenderMesh(IO.ComfyNode):
 
         tri = lv[lf]
         bvh = _build_triangle_bvh(tri)
+        surface = _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, texture, light_info, dev)
         # Camera from a Load3D / Preview3D viewer (three.js Y-up, same frame as the mesh), else auto-framed front view.
         cameras = _mesh_view_cameras(camera_info, lv)
         if resolved == "world normal":
@@ -1968,7 +2073,7 @@ class RenderMesh(IO.ComfyNode):
                 render_normal = torch.stack([r, u, -f])
             img, hit, depth = _render_view(tri, bvh, uv, lf, texture_hwc, eye, f, r, u, fov_rad, H, W,
                                            vertex_colors=vcols, vertex_normals=vnorms, render_normal=render_normal,
-                                           ortho_half=ortho_half)
+                                           ortho_half=ortho_half, surface=surface)
 
             if resolved == "depth":
                 img = torch.zeros_like(img)
@@ -2596,6 +2701,8 @@ def fill_holes_v2_fn(vertices, faces, max_perimeter=0.03, colors=None, weld_epsi
 def _process_mesh_batch(mesh, per_item_fn):
     """Dispatch list/batched/single mesh, extract colors, stack results."""
     mesh = copy.copy(mesh)
+    mesh.face_material_ids = None
+    mesh.material_slots = None
 
     def process_single(v, f, c, bar):
         v, f, c = per_item_fn(v, f, c)
