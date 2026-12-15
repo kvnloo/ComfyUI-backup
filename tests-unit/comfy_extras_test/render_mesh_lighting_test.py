@@ -341,6 +341,69 @@ class TestRenderMeshLighting:
         assert shadowed[32, 16].tolist() == pytest.approx(unshadowed[32, 16].tolist())
 
 
+def single_material_glb(material, emissive_rgb=None) -> bytes:
+    b = GltfBuilder()
+    if emissive_rgb is not None:
+        material = {**material, "emissiveTexture": {"index": b.png(np.full((2, 2, 3), emissive_rgb))}}
+    b.gltf["materials"] = [material]
+    b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                   "meshes": [{"primitives": [b.quad_primitive((-1, 0, 0), material=0)]}]})
+    return b.glb()
+
+
+BLACK_BASE = {"pbrMetallicRoughness": {"baseColorFactor": [0, 0, 0, 1]}}
+DARK = {"lights": [behind_light()]}
+
+
+class TestEmissive:
+    @pytest.mark.parametrize("material, emissive_rgb, expected", [
+        ({**BLACK_BASE, "emissiveFactor": [1, 1, 1]}, (255, 0, 0), [1.0, 0.0, 0.0]),
+        ({**BLACK_BASE, "emissiveFactor": [1, 1, 1],
+          "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 0.5}}}, (255, 0, 0),
+         [0.7354, 0.0, 0.0]),
+        ({**BLACK_BASE, "emissiveFactor": [0, 1, 0]}, None, [0.0, 1.0, 0.0]),
+        (BLACK_BASE, (255, 0, 0), [0.0, 0.0, 0.0]),
+    ])
+    def test_emission_is_added_after_lighting(self, material, emissive_rgb, expected):
+        image, _ = render(get_mesh(single_material_glb(material, emissive_rgb)), mode="auto", light_info=DARK)
+        assert image[LEFT].tolist() == pytest.approx(expected, abs=2e-3)
+
+    def test_without_light_info_emission_is_not_drawn(self):
+        mesh = get_mesh(single_material_glb({**BLACK_BASE, "emissiveFactor": [1, 1, 1]}, (255, 0, 0)))
+        image, _ = render(mesh, mode="auto")
+        assert image[LEFT][0] < 0.9
+
+    def test_each_material_slot_emits_its_own_colour(self):
+        b = GltfBuilder()
+        green = b.png(np.full((2, 2, 3), (0, 255, 0)))
+        b.gltf["materials"] = [
+            {**BLACK_BASE, "emissiveTexture": {"index": green}, "emissiveFactor": [1, 1, 1]},
+            {"pbrMetallicRoughness": {"baseColorFactor": [0, 0, 1, 1]}, "extensions": {"KHR_materials_unlit": {}}},
+        ]
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive((-1, 0, 0), material=0),
+                                                  b.quad_primitive((1, 0, 0), material=1)]}]})
+        mesh = get_mesh(b.glb())
+        assert mesh.material_slots[0]["emissive"] is not None
+        image, _ = render(mesh, light_info=DARK)
+        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=2e-3)
+        assert image[RIGHT].tolist() == pytest.approx([0.0, 0.0, 1.0], abs=2e-3)
+
+
+class TestSingleMaterialLighting:
+    def test_the_base_color_factor_is_lit(self):
+        mesh = get_mesh(single_material_glb({"pbrMetallicRoughness": {"baseColorFactor": [0, 1, 0, 1]}}))
+        light_info = {"lights": [], "environment": {"color": "#ffffff", "intensity": math.pi}}
+        image, _ = render(mesh, mode="auto", light_info=light_info)
+        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=2e-3)
+
+    def test_unlit_materials_ignore_the_lights(self):
+        mesh = get_mesh(single_material_glb({"pbrMetallicRoughness": {"baseColorFactor": [0, 0, 1, 1]},
+                                             "extensions": {"KHR_materials_unlit": {}}}))
+        image, _ = render(mesh, mode="auto", light_info=DARK)
+        assert image[LEFT].tolist() == pytest.approx([0.0, 0.0, 1.0], abs=2e-3)
+
+
 class TestMaterialSlotsAreDroppedWithTheirFaces:
     def test_topology_nodes_drop_the_slots(self):
         mesh = get_mesh(two_material_glb())

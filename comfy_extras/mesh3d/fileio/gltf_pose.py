@@ -233,12 +233,24 @@ def load_posed_primitives(gltf: dict, buffers: list[bytes], clip_index: int | No
     return prims
 
 
-def base_color_material(gltf: dict, buffers: list[bytes], base_dir: str | None, material_index, warn) -> dict:
-    """The parts of a glTF material the renderer uses: sRGB base color texture, linear factor, unlit flag."""
+def surface_material(gltf: dict, buffers: list[bytes], base_dir: str | None, material_index, warn) -> dict:
+    """The parts of a glTF material the renderer uses, as three.js GLTFLoader reads them: sRGB base color and
+    emissive textures, linear base color and emissive factors (emissive defaults to black), the
+    KHR_materials_emissive_strength multiplier and the KHR_materials_unlit flag."""
     if material_index is None:
-        return {"texture": None, "factor": np.ones(3, np.float32), "unlit": False}
+        return {"texture": None, "factor": np.ones(3, np.float32), "unlit": False,
+                "emissive": None, "emissive_factor": np.zeros(3, np.float32), "emissive_strength": 1.0}
     mat = gltf["materials"][material_index]
     pbr = mat.get("pbrMetallicRoughness", {})
+    extensions = mat.get("extensions", {})
     factor = np.asarray(pbr.get("baseColorFactor", (1.0, 1.0, 1.0, 1.0))[:3], np.float32)
     texture = _decode_texture(gltf, buffers, base_dir, pbr.get("baseColorTexture"), warn, "baseColorTexture")
-    return {"texture": texture, "factor": factor, "unlit": "KHR_materials_unlit" in mat.get("extensions", {})}
+    emissive = _decode_texture(gltf, buffers, base_dir, mat.get("emissiveTexture"), warn, "emissiveTexture")
+    return {
+        "texture": texture,
+        "factor": factor,
+        "unlit": "KHR_materials_unlit" in extensions,
+        "emissive": emissive,
+        "emissive_factor": np.asarray(mat.get("emissiveFactor", (0.0, 0.0, 0.0))[:3], np.float32),
+        "emissive_strength": float(extensions.get("KHR_materials_emissive_strength", {}).get("emissiveStrength", 1.0)),
+    }
