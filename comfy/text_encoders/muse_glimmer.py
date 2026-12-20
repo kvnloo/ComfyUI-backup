@@ -42,7 +42,10 @@ from comfy.text_encoders.tokenizer import FastTokenizer
 
 TREE_MODES = ("dflash_tree", "dflash_tree24", "dflash_tree32")
 DFLASH_MODES = ("dflash8", "dflash16", "dflash auto", *TREE_MODES)
-MAX_TREE_ROWS = max(32, SPEC_ROWS)
+# Muse-Glimmer is pure dense attention (zero GatedDeltaNet layers), so speculative verify
+# width is not capped by comfy_kitchen.gated_delta_slot_max (which can be 8 on Ampere/3060).
+MUSE_SPEC_ROWS = max(SPEC_ROWS, 32)
+MAX_TREE_ROWS = MUSE_SPEC_ROWS
 PREFILL_CHUNK_SIZE = 2048
 
 
@@ -323,6 +326,37 @@ class MuseGlimmerAttention(nn.Module):
             q, k, v, self.config.num_attention_heads, mask=mask, skip_reshape=True,
             scale=self.config.head_dim ** -0.5, enable_gqa=True, preferred_attention=self.comfy_attention)
 
+    def _gqa_spec_attend(self, q, k, v, mask):
+        """GQA head-folded verify attention: reads K/V once per KV head instead of groupsx.
+
+        Avoids CUTLASS fmha_sm80 launching with zero split-KV and 16x redundant K/V reads
+        for small speculative query widths over a dense additive float mask, while keeping
+        static tensor shapes (100% CUDA-graphable) across FixedKV, wrapped RingKV, and trees.
+        """
+        batch, heads, length, head_dim = q.shape
+        kv_heads = k.shape[1]
+        groups = heads // kv_heads
+        cap = k.shape[2]
+        qf = (q * (head_dim ** -0.5)).reshape(batch, kv_heads, groups * length, head_dim)
+        scores = torch.matmul(qf, k.transpose(-1, -2)).view(batch, kv_heads, groups, length, cap)
+        if mask is not None:
+            scores = scores + mask.view(1, 1, 1, length, cap)
+        probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(v.dtype)
+        out = torch.matmul(probs.view(batch, kv_heads, groups * length, cap), v)
+        return out.view(batch, kv_heads, groups, length, head_dim).permute(0, 3, 1, 2, 4).reshape(batch, length, heads * head_dim)
+
+    def _can_use_gqa_spec_attend(self, x, cache, length):
+        heads = self.config.num_attention_heads
+        kv_heads = self.config.num_key_value_heads
+        return (
+            x.device.type == "cuda"
+            and x.dtype == torch.bfloat16
+            and self.comfy_attention.method is None
+            and heads > kv_heads
+            and heads % kv_heads == 0
+            and length * heads * cache.key.shape[2] <= (1 << 22)
+        )
+
     def output(self, x, gate):
         return self.o_proj(x * gate.sigmoid())
 
@@ -359,7 +393,15 @@ class MuseGlimmerAttention(nn.Module):
             if spec_decode:
                 cache.write(k, v)
                 mask = cache.get_mask(length, x.dtype)
-                return self.output(self.attend(q, cache.key, cache.value, mask), gate), cache
+                can_slice = not enable_graph and not isinstance(cache, RingKV) and cache.tracker.get("tree") is None
+                if can_slice:
+                    valid = min(past + length, cache.key.shape[2])
+                    kv_k, kv_v, kv_m = cache.key[:, :, :valid], cache.value[:, :, :valid], mask[..., :valid]
+                else:
+                    kv_k, kv_v, kv_m = cache.key, cache.value, mask
+                if self._can_use_gqa_spec_attend(x, cache, length):
+                    return self.output(self._gqa_spec_attend(q, kv_k, kv_v, kv_m), gate), cache
+                return self.output(self.attend(q, kv_k, kv_v, kv_m), gate), cache
 
         # Prefill / chunked prefill / masked / uncached path uses chronological keys.
         if cache is not None:
@@ -744,7 +786,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         drafter = self.dflash if mtp in DFLASH_MODES else None
         if mtp in DFLASH_MODES and drafter is None:
             raise ValueError("This checkpoint has no DFlash drafter")
-        if mtp == "dflash16" and SPEC_ROWS < 16:
+        if mtp == "dflash16" and MUSE_SPEC_ROWS < 16:
             raise ValueError("DFlash M16 requires a backend with sixteen-row verification support")
         if mtp in TREE_MODES and dflash_tree_rows is not None and not (2 <= dflash_tree_rows <= MAX_TREE_ROWS):
             raise ValueError(f"dflash_tree_rows must be in [2, {MAX_TREE_ROWS}], got {dflash_tree_rows}")
@@ -840,12 +882,12 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             if dflash_tree_rows is not None:
                 capacity = int(dflash_tree_rows)
             else:
-                capacity = 24 if drafter_block >= 16 else min(8, SPEC_ROWS)
+                capacity = 24 if drafter_block >= 16 else min(8, MUSE_SPEC_ROWS)
             draft_rows = min(capacity, drafter_block)
         else:
             capacity = 16 if mtp == "dflash16" else 8
             draft_rows = capacity
-        depth_adaptive = mtp == "dflash auto" and SPEC_ROWS >= 16
+        depth_adaptive = mtp == "dflash auto" and MUSE_SPEC_ROWS >= 16
         verify_widths = (8, 16) if depth_adaptive else (capacity,)
         draft_widths = (8, 16) if depth_adaptive else (draft_rows,)
         max_rows = 16 if depth_adaptive else max(8, capacity)
@@ -855,7 +897,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         state = model_state.metadata if managed else {}
         past_length = state.get("length", 0)
         has_saved_cache = "caches" in state
-        ring_extra = state.get("ring_extra", 0 if has_saved_cache else max(SPEC_ROWS, max_rows))
+        ring_extra = state.get("ring_extra", 0 if has_saved_cache else max(16, max_rows))
         if ring_extra < max_rows and past_length + embeds.shape[1] + max_length + max_rows - 1 > cfg.sliding_window:
             raise ValueError(
                 f"The saved cache was created without speculative ring headroom (ring_extra={ring_extra}); "
@@ -867,7 +909,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
             cache = self.init_kv_cache(
                 embeds.shape[0], cap, device, dt, ring_extra=ring_extra, managed=managed,
-                pos_rows=max(SPEC_ROWS, ring_extra, max_rows),
+                pos_rows=max(16, ring_extra, max_rows),
             )
             if isinstance(cache, KVCacheModel):
                 cache = cache.load(model_state, device)

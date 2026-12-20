@@ -377,7 +377,7 @@ def test_dflash_auto_depth_switches_preserve_wrapped_ring_kv_and_graph_owners(mo
     prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
     comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
     try:
-        monkeypatch.setattr(muse, "SPEC_ROWS", slots)
+        monkeypatch.setattr(muse, "MUSE_SPEC_ROWS", slots)
         with torch.inference_mode():
             target, cfg = _mini_model(torch.float32, sliding_window=8, seed=2026)
             embeds = target.get_input_embeddings()(torch.arange(5)[None]).float()
@@ -508,9 +508,65 @@ def test_dflash_errors_without_drafter_or_m16_support(monkeypatch):
         with pytest.raises(ValueError, match="no DFlash drafter"):
             target.generate(embeds, mtp=mode)
     target.dflash = object()
-    monkeypatch.setattr(muse, "SPEC_ROWS", 8)
+    monkeypatch.setattr(muse, "MUSE_SPEC_ROWS", 8)
     with pytest.raises(ValueError, match="sixteen-row"):
         target.generate(embeds, mtp="dflash16")
+
+
+def test_muse_spec_rows_unlocked_when_llama_spec_rows_is_8(monkeypatch):
+    """Pure-attention Muse-Glimmer must allow dflash16/dflash_tree24/32 even when
+    comfy_kitchen.gated_delta_slot_max (llama.SPEC_ROWS) is 8 (e.g. RTX 3060 / Ampere)."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        monkeypatch.setattr(muse, "SPEC_ROWS", 8)
+        with torch.inference_mode():
+            model, cfg = _mini_model(torch.float32, sliding_window=8, seed=3060, with_dflash=True, dflash_window=16)
+            embeds = model.get_input_embeddings()(torch.arange(6)[None]).float()
+            expected = model.generate(embeds.clone(), max_length=20, do_sample=False, execution_dtype=torch.float32, mtp=False)
+            for mode in ("dflash16", "dflash_tree24", "dflash_tree32"):
+                assert model.generate(embeds.clone(), max_length=20, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("length", [8, 16, 24, 32])
+@pytest.mark.parametrize("masked_tree", [False, True])
+def test_gqa_spec_attend_matches_standard_attend(dtype, length, masked_tree):
+    """Head-folded GQA verify attention matches standard attend() across chain & tree masks."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        torch.manual_seed(404)
+        cfg = _mini_config(sliding_window=32)
+        attn = muse.MuseGlimmerAttention(cfg, index=0, device="cpu", dtype=dtype, operations=comfy.ops.manual_cast)
+        cap = 64
+        q = torch.randn(1, cfg.num_attention_heads, length, cfg.head_dim, dtype=dtype)
+        k = torch.randn(1, cfg.num_key_value_heads, cap, cfg.head_dim, dtype=dtype)
+        v = torch.randn(1, cfg.num_key_value_heads, cap, cfg.head_dim, dtype=dtype)
+        past = 20
+        slots = torch.arange(cap)
+        if masked_tree:
+            # Arbitrary tree ancestor mask on slots [past : past + length] plus committed prefix [0 : past].
+            allowed = torch.zeros((length, cap), dtype=torch.bool)
+            allowed[:, :past] = True
+            for r in range(length):
+                allowed[r, past + r] = True
+                if r > 0:
+                    allowed[r, past] = True
+                    allowed[r, past + r // 2] = True
+        else:
+            query_pos = torch.arange(past, past + length)
+            allowed = slots[None, :] <= query_pos[:, None]
+        mask = torch.zeros((1, 1, length, cap), dtype=dtype).masked_fill_(~allowed.view(1, 1, length, cap), float("-inf"))
+
+        ref = attn.attend(q, k, v, mask)
+        got = attn._gqa_spec_attend(q, k, v, mask)
+        diff = (ref.float() - got.float()).abs().max().item()
+        assert diff < (1e-5 if dtype == torch.float32 else 2e-2), f"dtype={dtype} len={length} tree={masked_tree} diff={diff}"
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
 
 
 @pytest.mark.parametrize("with_dflash", [False, True])
