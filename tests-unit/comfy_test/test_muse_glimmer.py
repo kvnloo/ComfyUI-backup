@@ -882,13 +882,37 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
 
 
+@pytest.fixture
+def kitchen_spec_attention(request, monkeypatch):
+    """Optionally route speculative verify attention through comfy-kitchen GQA decode + tree merge
+    (torch reference kernels on CPU) and count the calls."""
+    calls = {"gqa": 0, "merge": 0, "enabled": bool(getattr(request, "param", False))}
+    if getattr(request, "param", False):
+        import comfy_kitchen
+        gqa, merge = comfy_kitchen.flash_attention_decode_gqa, comfy_kitchen.flash_attention_decode_tree_merge
+
+        def counted_gqa(*args, **kwargs):
+            calls["gqa"] += 1
+            return gqa(*args, **kwargs)
+
+        def counted_merge(*args, **kwargs):
+            calls["merge"] += 1
+            return merge(*args, **kwargs)
+
+        monkeypatch.setattr(muse.MuseGlimmerAttention, "_kitchen_ready", lambda self, x: True)
+        monkeypatch.setattr(comfy_kitchen, "flash_attention_decode_gqa", counted_gqa)
+        monkeypatch.setattr(comfy_kitchen, "flash_attention_decode_tree_merge", counted_merge)
+    return calls
+
+
+@pytest.mark.parametrize("kitchen_spec_attention", [False, True], indirect=True)
 @pytest.mark.parametrize("sliding_window,prefill_len", [
     (64, 5),   # unwrapped MuseRingKV
     (8, 10),   # already wrapped MuseRingKV
     (8, 5),    # wraps mid-generation across tree compactions
 ])
 @pytest.mark.parametrize("branch_case", ["off_chain_deep", "root_alt_branch", "mid_tree_diverge"])
-def test_dflash_tree_multi_branch_exact_parity_and_compaction(sliding_window, prefill_len, branch_case):
+def test_dflash_tree_multi_branch_exact_parity_and_compaction(kitchen_spec_attention, sliding_window, prefill_len, branch_case):
     """Multi-branch tree verify commits ONLY the accepted non-chain root-to-leaf path,
     compacts KV slots accurately across wrapped/unwrapped MuseRingKV, and matches mtp=False."""
     prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
@@ -955,11 +979,45 @@ def test_dflash_tree_multi_branch_exact_parity_and_compaction(sliding_window, pr
             model.dflash = ControlledTreeDraft()
             actual = model.generate(embeds.clone(), max_length=26, mtp="dflash_tree", **settings)
             assert actual == expected
+            if kitchen_spec_attention["enabled"]:
+                assert kitchen_spec_attention["gqa"] > 0 and kitchen_spec_attention["merge"] > 0
             # Stop-token truncation after non-chain commit must also match exactly.
             stop = expected[10]
             assert model.generate(embeds.clone(), max_length=26, stop_tokens=[stop], mtp="dflash_tree", **settings) == expected[:expected.index(stop) + 1]
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("kitchen_spec_attention", [True], indirect=True)
+@pytest.mark.parametrize("sliding_window", [64, 8])
+@pytest.mark.parametrize("mode", ["dflash8", "dflash16", "dflash_tree", "dflash_tree24", "dflash_tree32"])
+def test_kitchen_gqa_spec_attention_exact_parity_global_and_unwrapped_ring(kitchen_spec_attention, sliding_window, mode):
+    """Verify attention through comfy-kitchen flash_attention_decode_gqa (+ tree merge for trees) keeps
+    bit-exact greedy parity on global layers and on ring layers while the window is unwrapped."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            model, cfg = _mini_model(torch.float32, sliding_window=sliding_window, seed=2718, with_dflash=True, dflash_window=16)
+            embeds = model.get_input_embeddings()(torch.arange(5)[None] * 3 % cfg.vocab_size).float()
+            settings = dict(do_sample=False, max_length=30, execution_dtype=torch.float32, repetition_penalty=1.1, presence_penalty=0.2)
+            expected = model.generate(embeds.clone(), mtp=False, **settings)
+            assert kitchen_spec_attention["gqa"] == 0
+            assert model.generate(embeds.clone(), mtp=mode, **settings) == expected
+            assert kitchen_spec_attention["gqa"] > 0
+            assert (kitchen_spec_attention["merge"] > 0) == mode.startswith("dflash_tree")
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_draft_tree_mask_i32_wraps_row_31_sign_bit():
+    from comfy.text_encoders.dflash import DraftTree
+    tree = DraftTree(list(range(-1, 31)), "cpu")
+    assert tree.mask.dtype == torch.int64 and tree.mask_i32.dtype == torch.int32
+    assert tree.mask_i32[31].item() == -1  # all 32 bits set
+    assert (tree.mask_i32.to(torch.int64) & 0xFFFFFFFF).tolist() == tree.mask.tolist()
+    small = DraftTree(list(range(-1, 7)), "cpu")
+    assert torch.equal(small.mask_i32, small.mask)
 
 
 @pytest.mark.parametrize("sliding_window", [64, 8])

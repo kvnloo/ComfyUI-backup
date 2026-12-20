@@ -74,7 +74,8 @@ def _shared_kv_state(batch, device, pos_rows=None):
     position = torch.empty((SPEC_ROWS if pos_rows is None else pos_rows,), device=device, dtype=torch.int64)
     seqlen = torch.empty((batch,), device=device, dtype=torch.int32)
     last_written = torch.empty((1,), device=device, dtype=torch.int64)
-    return position, seqlen, last_written, {"step": None, "masks": {}, "slots": None, "tree": None}
+    prefix_seqlen = torch.empty((batch,), device=device, dtype=torch.int32)
+    return position, seqlen, last_written, {"step": None, "masks": {}, "slots": None, "tree": None, "prefix_seqlen": prefix_seqlen}
 
 
 def _tree_step_key(tree):
@@ -141,6 +142,7 @@ class MuseFixedKV(FixedKV):
         t["step"] = step_key
         torch.arange(self.index, self.index + self.position.shape[0], out=self.position)
         self.seqlen.fill_(self.index + num_tokens)
+        t["prefix_seqlen"].fill_(self.index)
         self.last_written.fill_(self.index + num_tokens - 1)
         if mask_dtype is not None:
             self._update_mask(num_tokens, mask_dtype)
@@ -235,6 +237,7 @@ class MuseRingKV(RingKV):
         torch.arange(self.index, self.index + self.position.shape[0], out=self.position)
         self.position.remainder_(cap)
         self.seqlen.fill_(min(self.index + num_tokens, cap))
+        t["prefix_seqlen"].fill_(min(self.index, cap))
         self.last_written.fill_(self.index + num_tokens - 1)
         if mask_dtype is not None:
             self._update_mask(num_tokens, mask_dtype)
@@ -345,6 +348,39 @@ class MuseGlimmerAttention(nn.Module):
         out = torch.matmul(probs.view(batch, kv_heads, groups * length, cap), v)
         return out.view(batch, kv_heads, groups, length, head_dim).permute(0, 3, 1, 2, 4).reshape(batch, length, heads * head_dim)
 
+    def _kitchen_ready(self, x):
+        """Native head_dim-128 GQA decode + 32-row tree merge (comfy-kitchen with ``causal_tree_mask``)."""
+        if x.device.type != "cuda" or x.dtype != torch.bfloat16 or self.comfy_attention.method is not None:
+            return False
+        if self.config.head_dim not in (128, 256):
+            return False
+        if getattr(getattr(comfy_kitchen, "flash_attention", None), "causal_tree_mask", None) is None:
+            return False
+        return comfy_kitchen.flash_attention_decode_gqa_is_available(x.device, x.dtype)
+
+    def _kitchen_spec_ok(self, x, cache, length, enable_graph):
+        """Whether speculative verify attention can run on comfy-kitchen GQA decode (no dense mask).
+
+        Global layers always can. Sliding-window ring layers only while the whole sequence still
+        fits inside the window (the kernel has no window/ring support) and outside CUDA graphs,
+        where this choice would otherwise be baked into the captured graph.
+        """
+        if length > 32 or not self._kitchen_ready(x):
+            return False
+        if self.sliding_window is None:
+            return True
+        return not enable_graph and cache.index + length <= self.sliding_window
+
+    def _kitchen_spec_attend(self, q, k, v, cache):
+        tree = cache.tracker.get("tree")
+        if tree is None:
+            return comfy_kitchen.flash_attention_decode_gqa(q, cache.key, cache.value, cache.seqlen)
+        # every row attends the committed prefix, then its ancestors and itself through the log-sum-exp
+        out, lse = comfy_kitchen.flash_attention_decode_gqa(
+            q, cache.key, cache.value, cache.tracker["prefix_seqlen"], return_lse=True, causal=False)
+        return comfy_kitchen.flash_attention_decode_tree_merge(
+            out, lse, q, k, v, tree.mask_i32[:q.shape[2]], torch.empty_like(out))
+
     def _can_use_gqa_spec_attend(self, x, cache, length):
         heads = self.config.num_attention_heads
         kv_heads = self.config.num_key_value_heads
@@ -392,6 +428,8 @@ class MuseGlimmerAttention(nn.Module):
                 return self.output(self.attend(q, cache.key, cache.value, mask), gate), cache
             if spec_decode:
                 cache.write(k, v)
+                if self._kitchen_spec_ok(x, cache, length, enable_graph):
+                    return self.output(self._kitchen_spec_attend(q, k, v, cache), gate), cache
                 mask = cache.get_mask(length, x.dtype)
                 can_slice = not enable_graph and not isinstance(cache, RingKV) and cache.tracker.get("tree") is None
                 if can_slice:
@@ -597,7 +635,7 @@ class MuseGlimmerModel(nn.Module):
             if fixed_kv:
                 need_mask = False
                 if spec_decode:
-                    need_mask = True
+                    need_mask = not layer.self_attn._kitchen_spec_ok(x, past_kv, seq_len, enable_graph)
                 elif fixed_kv_decode:
                     is_ring = isinstance(past_kv, RingKV)
                     oversized_ring = is_ring and past_kv.key.shape[2] > past_kv.window

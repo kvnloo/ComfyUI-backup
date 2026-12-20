@@ -47,6 +47,7 @@ class DraftTree:
         self.device = device
         self.rows = len(parent)
         self.mask = None
+        self.mask_i32 = None
         self.positions = None
         self.ancestor_bool = None
         self.version = 0
@@ -103,13 +104,18 @@ class DraftTree:
         mask = torch.tensor(bits_list, dtype=mask_dtype, device=self.device)
         positions = torch.tensor([self.depth], dtype=torch.long, device=self.device)
         anc = torch.tensor(anc_rows, dtype=torch.bool, device=self.device)
+        # int32 bit pattern for kitchen kernels (read as uint32): row 31 sets the sign bit.
+        wrapped = [b - (1 << 32) if b >= (1 << 31) else b for b in bits_list]
+        mask_i32 = torch.tensor(wrapped, dtype=torch.int32, device=self.device)
         if self.mask is None:
             self.mask = mask
+            self.mask_i32 = mask_i32
             self.positions = positions
             self.ancestor_bool = anc
         else:
             # Preserve tensor addresses across topology updates for CUDA-graph compatibility.
             self.mask.copy_(mask)
+            self.mask_i32.copy_(mask_i32)
             self.positions.copy_(positions)
             self.ancestor_bool.copy_(anc)
         self.version += 1
