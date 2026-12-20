@@ -256,6 +256,9 @@ class MuseNorm(nn.Module):
             if w.device != x.device or w.dtype != x.dtype:
                 w = comfy.model_management.cast_to(w, dtype=x.dtype, device=x.device)
             return rms_norm(x, w, self.eps)
+        if x.device.type == "cuda" and hasattr(comfy_kitchen, "rms_norm_centered"):
+            w = self.weight if self.weight.device == x.device else comfy.model_management.cast_to(self.weight, dtype=self.weight.dtype, device=x.device)
+            return comfy_kitchen.rms_norm_centered(x, w, self.eps, add_one=True)
         # Centered RMSNorm (1 + w) keeps FP32 scale to preserve BF16 precision near 1.0.
         w_eff = comfy.model_management.cast_to(self.weight, dtype=torch.float32, device=x.device) + 1.0
         if x.dtype == torch.float32:
