@@ -18,7 +18,7 @@ import comfy.utils
 import comfy_kitchen
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_for_device
 from comfy.rmsnorm import rms_norm
-from comfy.text_encoders.dflash import AsyncContextCommitter, DFlash, DraftTree
+from comfy.text_encoders.dflash import AsyncContextCommitter, DFlash, DraftTree, gqa_folded_attention
 from comfy.text_encoders.gemma4 import RingKV
 from comfy.text_encoders.suffix_draft import BreakEvenGovernor, SuffixLookupIndex
 from comfy.text_encoders.llama import (
@@ -258,6 +258,14 @@ class MuseNorm(nn.Module):
         self.eps = eps
         self.centered = centered
 
+    @property
+    def input_act(self):
+        return "rms_norm_centered" if self.centered else "rms_norm"
+
+    def scale(self):
+        # Raw checkpoint weight: the centered fused quantizer adds 1.0 in FP32, with no BF16 rounding.
+        return self.weight
+
     def forward(self, x):
         if not self.centered:
             w = self.weight
@@ -302,10 +310,17 @@ class MuseGlimmerAttention(nn.Module):
             setattr(self, name, operations.Linear(k, n, bias=False, device=device, dtype=dtype))
         self.combined_qkvg = comfy.ops.CombinedLinear((self.q_proj, self.k_proj, self.v_proj, self.gate_proj))
 
-    def project(self, x):
+    def project(self, x, norm=None):
+        """QKV+gate projections of ``norm(x)``; ``norm`` folds into the combined linear's input quantizer."""
         c = self.config
         shape = (*x.shape[:2], -1, c.head_dim)
-        qkvg = self.combined_qkvg.forward(x)
+        if norm is not None:
+            qkvg = comfy.ops.linear_input_act(self.combined_qkvg, x, norm.input_act, norm.scale(), norm.eps)
+            if qkvg is NotImplemented:
+                x = norm(x)
+                qkvg = self.combined_qkvg.forward(x)
+        else:
+            qkvg = self.combined_qkvg.forward(x)
         if qkvg is not NotImplemented:
             q, k, v, gate = qkvg.split((self.inner, self.kv, self.kv, self.inner), dim=-1)
             return (q.view(shape).transpose(1, 2),
@@ -336,17 +351,7 @@ class MuseGlimmerAttention(nn.Module):
         for small speculative query widths over a dense additive float mask, while keeping
         static tensor shapes (100% CUDA-graphable) across FixedKV, wrapped RingKV, and trees.
         """
-        batch, heads, length, head_dim = q.shape
-        kv_heads = k.shape[1]
-        groups = heads // kv_heads
-        cap = k.shape[2]
-        qf = (q * (head_dim ** -0.5)).reshape(batch, kv_heads, groups * length, head_dim)
-        scores = torch.matmul(qf, k.transpose(-1, -2)).view(batch, kv_heads, groups, length, cap)
-        if mask is not None:
-            scores = scores + mask.view(1, 1, 1, length, cap)
-        probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(v.dtype)
-        out = torch.matmul(probs.view(batch, kv_heads, groups * length, cap), v)
-        return out.view(batch, kv_heads, groups, length, head_dim).permute(0, 3, 1, 2, 4).reshape(batch, length, heads * head_dim)
+        return gqa_folded_attention(q, k, v, mask)
 
     def _kitchen_ready(self, x):
         """Native head_dim-128 GQA decode + 32-row tree merge (comfy-kitchen with ``causal_tree_mask``)."""
@@ -403,9 +408,9 @@ class MuseGlimmerAttention(nn.Module):
             return False
         return comfy_kitchen.flash_attention_decode_is_available(x.device)
 
-    def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
+    def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False, norm=None):
         batch_size, length, _ = x.shape
-        q, k, v, gate = self.project(x)
+        q, k, v, gate = self.project(x, norm)
         q, k = self.normalize(q, k, freqs_cis)
         past = cache.index if cache is not None else 0
 
@@ -495,16 +500,17 @@ class MuseGlimmerLayer(nn.Module):
             setattr(self, name, MuseNorm(config.hidden_size, eps, centered=True, device=device, dtype=dtype))
 
     def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
-        h, present_kv = self.self_attn(self.input_layernorm(x), freqs_cis, attention_mask, cache, enable_graph=enable_graph, spec_decode=spec_decode)
+        h, present_kv = self.self_attn(x, freqs_cis, attention_mask, cache, enable_graph=enable_graph, spec_decode=spec_decode,
+                                       norm=self.input_layernorm)
         h = self.post_attention_layernorm(h)
         if enable_graph:
             # in-place into the static buffer so CUDA-graph replays land in x
             output = x
             x = torch.add(x, h, out=output)
-            x = torch.add(x, self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x))), out=output)
+            x = torch.add(x, self.post_feedforward_layernorm(self.mlp(x, norm=self.pre_feedforward_layernorm)), out=output)
         else:
             x = x + h
-            x = x + self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x)))
+            x = x + self.post_feedforward_layernorm(self.mlp(x, norm=self.pre_feedforward_layernorm))
         return x, present_kv
 
 

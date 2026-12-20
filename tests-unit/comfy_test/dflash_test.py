@@ -535,3 +535,35 @@ def test_candidate_selector_full_trunk_tree24_and_tree32(max_nodes):
             assert dt.ancestor_bool[r, a].item()
             assert (int(dt.mask[r].item()) >> a) & 1 == 1
             a = parent[a]
+
+
+def test_folded_gqa_draft_attention_matches_default(monkeypatch):
+    """The head-folded GQA attention used on CUDA gives the same drafter logits as the default path."""
+    import comfy.text_encoders.dflash as dflash_module
+
+    torch.manual_seed(31)
+    model = fill(DFlash(config(), "cpu", torch.float32, comfy.ops.manual_cast))
+    head = fill(comfy.ops.manual_cast.Linear(32, 40, bias=False))
+    contexts = torch.randn(1, 40, 64)
+    embeds = torch.randn(1, 8, 32)
+    anchor = torch.tensor([[2]])
+    observed = []
+    original = model.candidate_selector.forward
+
+    def capture(hidden, logits, token):
+        observed.append(logits.clone())
+        return original(hidden, logits, token)
+
+    monkeypatch.setattr(model.candidate_selector, "forward", capture)
+    folded_calls = []
+    for folded in (False, True):
+        monkeypatch.setattr(dflash_module, "folded_attention_ok", lambda q, k, attention, folded=folded: folded)
+        if folded:
+            fold = dflash_module.gqa_folded_attention
+            monkeypatch.setattr(dflash_module, "gqa_folded_attention", lambda *a: folded_calls.append(1) or fold(*a))
+        cache = model.init_cache(1, "cpu", torch.float32)
+        model(embeds.clone(), contexts[:, :11], 11, 11, cache, head, anchor, False)
+        model(embeds.clone(), torch.nn.functional.pad(contexts[:, 11:14], (0, 0, 0, 5)), 14, 3, cache, head, anchor, False)
+    assert folded_calls
+    torch.testing.assert_close(observed[0], observed[2], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(observed[1], observed[3], atol=1e-5, rtol=1e-5)

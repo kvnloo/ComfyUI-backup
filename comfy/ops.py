@@ -20,6 +20,7 @@ import torch
 import logging
 import contextlib
 import dataclasses
+import functools
 import inspect
 import comfy.model_management
 from comfy.cli_args import args, PerformanceFeature
@@ -1067,6 +1068,23 @@ INPUT_ACT_EAGER = {
 }
 
 
+@functools.lru_cache(maxsize=None)
+def _kitchen_has_input_act(name):
+    try:
+        from comfy_kitchen.backends._activations import INPUT_ACT_TO_CODE
+    except ImportError:
+        return False
+    return name in INPUT_ACT_TO_CODE
+
+
+def _rms_norm_centered(x, weight, eps):
+    """RMSNorm with scale ``1 + weight``, the 1.0 added in FP32 so BF16 weights keep their precision."""
+    scale = comfy.model_management.cast_to(weight, dtype=torch.float32, device=x.device) + 1.0
+    if x.dtype == torch.float32:
+        return comfy.rmsnorm.rms_norm(x, scale, eps)
+    return comfy.rmsnorm.rms_norm(x.float(), scale, eps).to(x.dtype)
+
+
 @contextlib.contextmanager
 def _input_act_weight(x, input_act, act_weight, act_eps):
     if input_act == "rms_norm" and isinstance(act_weight, torch.nn.Module):
@@ -1085,6 +1103,8 @@ def _eager_input_act(x, input_act, act_weight=None, act_eps=0.0):
     if input_act == "rms_norm":
         with _input_act_weight(x, input_act, act_weight, act_eps) as (weight, eps):
             return comfy.rmsnorm.rms_norm(x, weight, eps)
+    if input_act == "rms_norm_centered":
+        return _rms_norm_centered(x, act_weight, act_eps)
     return INPUT_ACT_EAGER[input_act](x)
 
 
@@ -1102,6 +1122,10 @@ def _fp16_linear_wanted(x):
 def _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps,
                                    residual, residual_scale):
     if comfy.model_management.in_training or not isinstance(weight, QuantizedTensor):
+        return NotImplemented
+    # Older comfy-kitchen builds cannot fold a centered norm into the quantizer; the caller then
+    # runs the norm eagerly.
+    if input_act == "rms_norm_centered" and not _kitchen_has_input_act(input_act):
         return NotImplemented
     with _input_act_weight(x, input_act, act_weight, act_eps) as (act_weight, act_eps):
         return weight.linear_input_act(

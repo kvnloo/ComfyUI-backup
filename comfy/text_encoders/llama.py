@@ -887,7 +887,7 @@ class MLP(nn.Module):
         # norm: the block's pre-norm, folded into the merged projection's input quantizer where supported
         gate_up = self.gate_up_proj if self.merged_mlp else self.combined_gate_up
         if norm is not None:
-            combined = comfy.ops.linear_input_act(gate_up, x, "rms_norm", norm.scale(), norm.eps)
+            combined = comfy.ops.linear_input_act(gate_up, x, getattr(norm, "input_act", "rms_norm"), norm.scale(), norm.eps)
         else:
             combined = comfy.ops.linear_input_act(gate_up, x, None)
         if combined is not NotImplemented:

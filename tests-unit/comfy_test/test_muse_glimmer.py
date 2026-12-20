@@ -1286,3 +1286,46 @@ def test_ema_break_even_governor_bypass_probe_and_exact_parity():
             assert live_gov.draft_steps == calls
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_eager_rms_norm_centered_input_act_matches_muse_norm(dtype):
+    norm = muse.MuseNorm(64, 1e-5, centered=True, device="cpu", dtype=dtype)
+    with torch.no_grad():
+        norm.weight.uniform_(-0.15, 0.15)
+        x = torch.randn(2, 5, 64, dtype=dtype)
+        assert norm.input_act == "rms_norm_centered"
+        assert muse.MuseNorm(64, 1e-5, device="cpu", dtype=dtype).input_act == "rms_norm"
+        assert norm.scale() is norm.weight
+        assert torch.equal(comfy.ops._eager_input_act(x, norm.input_act, norm.scale(), norm.eps), norm(x))
+
+
+def test_centered_norm_folds_into_combined_linears_with_exact_parity(monkeypatch):
+    """With a fused linear_input_act available, both pre-norms fold into the QKVG and gate/up
+    linears (norm weight passed raw) and generation stays bit-exact, including DFlash verify."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            model, cfg = _mini_model(torch.float32, sliding_window=8, seed=1717, with_dflash=True, dflash_window=16)
+            embeds = model.get_input_embeddings()(torch.arange(6)[None]).float()
+            settings = dict(do_sample=False, max_length=24, execution_dtype=torch.float32, repetition_penalty=1.1, presence_penalty=0.2)
+            expected = model.generate(embeds.clone(), mtp=False, **settings)
+
+            calls = []
+
+            def fused(linear, x, input_act, act_weight=None, act_eps=0.0, residual=None, residual_scale=None):
+                calls.append((isinstance(linear, comfy.ops.CombinedLinear), input_act))
+                h = comfy.ops._eager_input_act(x, input_act, act_weight, act_eps)
+                if isinstance(linear, comfy.ops.CombinedLinear):
+                    return torch.cat([member(h) for member in linear.linears], dim=-1)
+                return linear(h)
+
+            monkeypatch.setattr(comfy.ops, "linear_input_act", fused)
+            for mode in (False, "dflash8", "dflash_tree24"):
+                calls.clear()
+                assert model.generate(embeds.clone(), mtp=mode, **settings) == expected
+                centered = [c for c in calls if c == (True, "rms_norm_centered")]
+                assert len(centered) >= 2 * cfg.num_hidden_layers
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
