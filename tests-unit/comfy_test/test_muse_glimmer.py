@@ -986,15 +986,130 @@ def test_suffix_copy_lookup_hits_rollback_and_draft_cache_consistency():
             assert actual_bad == expected
             assert bad_suffix.hits >= 1
 
-            # Also verify suffix_draft works seamlessly with dflash_tree and wrapped RingKV.
+            # Also verify suffix_draft works seamlessly with dflash_tree (explicit suffix_min_draft_len=1) and wrapped RingKV.
             tree_suffix = SuffixLookupIndex(min_match=4)
             tree_suffix.extend(anchor_seq + expected[1:5] + [sep] + anchor_seq)
             actual_tree = target.generate(
                 embeds.clone(), max_length=24, mtp="dflash_tree", initial_tokens=prompt_ids,
-                suffix_draft=tree_suffix, **settings,
+                suffix_draft=tree_suffix, suffix_min_draft_len=1, **settings,
             )
             assert actual_tree == expected
             assert tree_suffix.hits >= 1
+
+            # Verify default suffix_min_draft_len gating skips tiny 4-token hits under dflash16 (default min_draft=8).
+            # History has exactly 4 continuation tokens strictly before the end (cont_start=4, n=8).
+            short_suffix = SuffixLookupIndex(min_match=4)
+            short_suffix.extend(anchor_seq + anchor_seq)
+            actual_gated = target.generate(
+                embeds.clone(), max_length=24, mtp="dflash16", initial_tokens=prompt_ids,
+                suffix_draft=short_suffix, **settings,
+            )
+            assert actual_gated == expected
+            assert short_suffix.hits == 0
+
+            # Verify graph-resident padded suffix: partial match (valid_len=5 < rows-1=7) stays at full width=8
+            # with decode_buffers attached.
+            verify_shapes = []
+            orig_model_fwd = target.model.forward
+
+            def spy_model_fwd(*args, **kwargs):
+                emb = kwargs.get("embeds")
+                freqs = kwargs.get("freqs_cis")
+                pkv = kwargs.get("past_key_values")
+                if emb is not None and pkv is not None and pkv[0].index > 0 and emb.shape[1] > 1:
+                    verify_shapes.append((emb.shape[1], freqs.shape[2] if freqs is not None else None, kwargs.get("decode_buffers") is not None))
+                return orig_model_fwd(*args, **kwargs)
+
+            target.model.forward = spy_model_fwd
+            padded_suffix = SuffixLookupIndex(min_match=4)
+            # Exact valid_len=5 (< max_draft=7 for dflash8): cont_start=4, n=9.
+            padded_suffix.extend(anchor_seq + expected[1:2] + anchor_seq)
+            actual_padded = target.generate(
+                embeds.clone(), max_length=24, mtp="dflash8", initial_tokens=prompt_ids,
+                suffix_draft=padded_suffix, **settings,
+            )
+            assert actual_padded == expected
+            assert padded_suffix.hits >= 1
+            assert verify_shapes[0] == (8, 8, True)
+            assert padded_suffix.tokens_drafted == 5
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("mode,target_rows", [
+    ("dflash_tree24", 24),
+    ("dflash_tree32", 32),
+])
+@pytest.mark.parametrize("sliding_window,prefill_len", [
+    (64, 5),   # unwrapped MuseRingKV
+    (8, 10),   # wrapped MuseRingKV across sliding-window boundary
+])
+def test_dflash_tree24_and_tree32_full_trunk_and_wrapped_ring_kv(mode, target_rows, sliding_window, prefill_len):
+    """dflash_tree24/32 preserve the full 16-node primary trunk while verifying 24/32 nodes
+    with exact greedy parity across both unwrapped and wrapped MuseRingKV."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            # 1. Real DFlash2 (block_size=16) emitting full 24/32-node trees.
+            model, cfg = _mini_model(torch.float32, sliding_window=sliding_window, seed=1024, with_dflash=True, dflash_window=16)
+            ids = (torch.arange(prefill_len)[None] * 3 + 1) % cfg.vocab_size
+            embeds = model.get_input_embeddings()(ids).float()
+            settings = dict(do_sample=False, repetition_penalty=1.15, presence_penalty=0.25, execution_dtype=torch.float32)
+            expected = model.generate(embeds.clone(), max_length=28, mtp=False, **settings)
+
+            seen_tree_sizes = []
+            orig_ft = model.dflash.forward_tree
+
+            def spy_ft(*args, **kwargs):
+                toks, parent = orig_ft(*args, **kwargs)
+                seen_tree_sizes.append((len(parent), parent[:16]))
+                assert kwargs.get("max_nodes") == target_rows
+                assert args[0].shape[1] == 16  # drafter always runs 16-row block
+                return toks, parent
+
+            model.dflash.forward_tree = spy_ft
+            actual = model.generate(embeds.clone(), max_length=28, mtp=mode, **settings)
+            assert actual == expected
+            assert seen_tree_sizes
+            assert all(n == target_rows and trunk == list(range(-1, 15)) for n, trunk in seen_tree_sizes)
+
+            # 2. Controlled off-chain branch win at index >= 16 (including bit 31 for tree32!).
+            def wrong(tok):
+                return (tok + 1) % cfg.vocab_size
+
+            class ControlledWideTree:
+                window = 16
+                mask_token_id = cfg.vocab_size - 1
+                target_layers = [1, 3]
+
+                def init_cache(self, batch, device, dtype, block_size):
+                    return []
+
+                def forward_tree(self, x, context, pos, context_length, cache, head, anchor, enable_graph,
+                                 graph_owners=None, branch_factor=2, max_nodes=None):
+                    n = target_rows
+                    start = pos - prefill_len + 1
+                    e = expected[start:start + 16] + [0] * 16
+                    # Nodes 0..15: full primary trunk. Nodes 16..n-1: alternates off trunk nodes.
+                    parent = list(range(-1, 15))
+                    toks = [wrong(e[0])] + [wrong(e[i]) for i in range(1, 15)]
+                    for r in range(16, n):
+                        parent.append(0 if r == n - 1 else (r - 16) % 15)
+                        toks.append(wrong(e[0]))
+                    # Place exact match on the VERY LAST alternate node (index 23 or 31!).
+                    if pos % 2 == 0:
+                        toks[n - 2] = e[0]  # node n-1 is a child of root 0
+                    else:
+                        # Deep on-chain match of length 15 on primary trunk.
+                        for d in range(15):
+                            toks[d] = e[d]
+                    return torch.tensor([toks], device=x.device, dtype=torch.long), parent
+
+            ctrl_model, _ = _mini_model(torch.float32, sliding_window=sliding_window, seed=1024, with_dflash=False)
+            ctrl_model.dflash = ControlledWideTree()
+            actual_ctrl = ctrl_model.generate(embeds.clone(), max_length=28, mtp=mode, **settings)
+            assert actual_ctrl == expected
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
 

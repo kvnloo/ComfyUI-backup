@@ -99,7 +99,8 @@ class DraftTree:
             bits_list.append(bits)
             anc_rows.append(row)
 
-        mask = torch.tensor(bits_list, dtype=torch.int32, device=self.device)
+        mask_dtype = torch.int32 if self.rows <= 31 else torch.int64
+        mask = torch.tensor(bits_list, dtype=mask_dtype, device=self.device)
         positions = torch.tensor([self.depth], dtype=torch.long, device=self.device)
         anc = torch.tensor(anc_rows, dtype=torch.bool, device=self.device)
         if self.mask is None:
@@ -263,11 +264,17 @@ class CandidateSelector(nn.Module):
             path.append(predecessor)
         return torch.stack(path, dim=1)
 
-    def select_tree(self, hidden, logits, anchor, max_nodes, branch_factor=2):
+    def select_tree(self, hidden, logits, anchor, max_nodes, branch_factor=2, preserve_trunk=None):
         """Extract a compact multi-branch draft tree from the bilinear Markov lattice.
 
-        Returns ``(tokens, parent)`` where ``tokens`` has shape ``(B, max_nodes - 1)`` for
-        draft nodes ``1..max_nodes-1`` and ``parent`` is a length-``max_nodes`` list with
+        When ``preserve_trunk`` is True (the default whenever ``max_nodes > hidden.shape[1] + 1``,
+        e.g. ``max_nodes=24`` or ``32`` on a 16-row DFlash2 block), the entire argmax primary chain
+        (nodes ``0..max_depth``) is ALWAYS preserved and remaining node budget is spent on the
+        highest expected-gain alternate branches (and their Markov continuations when
+        ``branch_factor >= 2``).
+
+        Returns ``(tokens, parent)`` where ``tokens`` has shape ``(1, num_nodes - 1)`` for
+        draft nodes ``1..num_nodes-1`` and ``parent`` is a length-``num_nodes`` list with
         ``parent[0] == -1`` and ``parent[r] < r`` for every ``r >= 1``.
         """
         if hidden.shape[0] != 1:
@@ -281,6 +288,9 @@ class CandidateSelector(nn.Module):
         if max_nodes == 1 or max_depth == 0:
             return torch.empty((1, 0), device=hidden.device, dtype=torch.long), [-1]
 
+        if preserve_trunk is None:
+            preserve_trunk = max_nodes > max_depth + 1
+
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=False)
         hidden = self.hidden_projection(hidden)
         dtype = hidden.dtype
@@ -288,41 +298,74 @@ class CandidateSelector(nn.Module):
         unary = unary.to(dtype)
         k_branch = min(branch_factor, self.top_k)
 
-        def expand_scores(depth_idx, pred_token):
+        def expand_scores(depth_idx, pred_token, limit):
             pred_t = torch.tensor([pred_token], device=hidden.device, dtype=torch.long)
             query = self._embed_codebook(self.predecessor_codebook, pred_t, dtype) * hidden[:, depth_idx]
             scores = unary[:, depth_idx] + torch.bmm(successor[:, depth_idx], query.unsqueeze(-1)).squeeze(-1)
             logp = F.log_softmax(scores[0].float(), dim=-1)
-            top_lp, top_idx = logp.topk(k_branch, dim=-1, sorted=True)
+            top_lp, top_idx = logp.topk(min(limit, self.top_k), dim=-1, sorted=True)
             top_tok = candidates[0, depth_idx].gather(-1, top_idx)
             return top_lp.tolist(), top_tok.tolist()
 
-        # Best-first expansion over cumulative Markov log-probabilities guarantees parent[r] < r.
         parent = [-1]
         depth = [0]
         draft_tokens = []
         heap = []
         seq = 0
         root_tok = int(anchor[0, 0].item())
-        top_lp, top_tok = expand_scores(0, root_tok)
-        for rank, (lp, tok) in enumerate(zip(top_lp, top_tok)):
-            # Tie-break by rank so the argmax child is always popped first at equal score.
-            heapq.heappush(heap, (-lp, 0, rank, seq, 0, tok))
-            seq += 1
 
-        while len(parent) < max_nodes and heap:
-            neg_cum, d_parent, _rank, _seq, p_idx, tok = heapq.heappop(heap)
-            r_idx = len(parent)
-            r_depth = d_parent + 1
-            parent.append(p_idx)
-            depth.append(r_depth)
-            draft_tokens.append(tok)
-            if r_depth < max_depth and len(parent) < max_nodes:
-                cum_lp = -neg_cum
-                child_lp, child_tok = expand_scores(r_depth, tok)
-                for rank, (lp, c_tok) in enumerate(zip(child_lp, child_tok)):
-                    heapq.heappush(heap, (-(cum_lp + lp), r_depth, rank, seq, r_idx, c_tok))
-                    seq += 1
+        if preserve_trunk:
+            # Phase 1: Always retain the full argmax primary trunk (0 -> 1 -> ... -> trunk_len).
+            trunk_len = min(max_depth, max_nodes - 1)
+            pred = root_tok
+            cum_lp = 0.0
+            alt_limit = self.top_k if branch_factor >= 2 else 1
+            for d in range(trunk_len):
+                top_lp, top_tok = expand_scores(d, pred, alt_limit)
+                parent.append(d)
+                depth.append(d + 1)
+                draft_tokens.append(top_tok[0])
+                if branch_factor >= 2 and len(top_lp) > 1:
+                    for rank in range(1, len(top_lp)):
+                        heapq.heappush(heap, (-(cum_lp + top_lp[rank]), d + 1, rank, seq, d, top_tok[rank]))
+                        seq += 1
+                cum_lp += top_lp[0]
+                pred = top_tok[0]
+
+            # Phase 2: Spend remaining node budget on highest expected-gain alternate branches.
+            while len(parent) < max_nodes and heap:
+                neg_cum, r_depth, _rank, _seq, p_idx, tok = heapq.heappop(heap)
+                r_idx = len(parent)
+                parent.append(p_idx)
+                depth.append(r_depth)
+                draft_tokens.append(tok)
+                if r_depth < max_depth and len(parent) < max_nodes:
+                    alt_cum = -neg_cum
+                    child_lp, child_tok = expand_scores(r_depth, tok, min(k_branch, 2))
+                    for rank, (lp, c_tok) in enumerate(zip(child_lp, child_tok)):
+                        heapq.heappush(heap, (-(alt_cum + lp), r_depth + 1, rank, seq, r_idx, c_tok))
+                        seq += 1
+        else:
+            # Best-first expansion over cumulative Markov log-probabilities guarantees parent[r] < r.
+            top_lp, top_tok = expand_scores(0, root_tok, k_branch)
+            for rank, (lp, tok) in enumerate(zip(top_lp, top_tok)):
+                # Tie-break by rank so the argmax child is always popped first at equal score.
+                heapq.heappush(heap, (-lp, 0, rank, seq, 0, tok))
+                seq += 1
+
+            while len(parent) < max_nodes and heap:
+                neg_cum, d_parent, _rank, _seq, p_idx, tok = heapq.heappop(heap)
+                r_idx = len(parent)
+                r_depth = d_parent + 1
+                parent.append(p_idx)
+                depth.append(r_depth)
+                draft_tokens.append(tok)
+                if r_depth < max_depth and len(parent) < max_nodes:
+                    cum_lp = -neg_cum
+                    child_lp, child_tok = expand_scores(r_depth, tok, k_branch)
+                    for rank, (lp, c_tok) in enumerate(zip(child_lp, child_tok)):
+                        heapq.heappush(heap, (-(cum_lp + lp), r_depth, rank, seq, r_idx, c_tok))
+                        seq += 1
 
         return torch.tensor([draft_tokens], device=hidden.device, dtype=torch.long), parent
 

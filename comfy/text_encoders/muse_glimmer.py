@@ -40,7 +40,9 @@ from comfy.text_encoders.token_stream import report_generated_tokens
 from comfy.text_encoders.tokenizer import FastTokenizer
 
 
-DFLASH_MODES = ("dflash8", "dflash16", "dflash auto", "dflash_tree")
+TREE_MODES = ("dflash_tree", "dflash_tree24", "dflash_tree32")
+DFLASH_MODES = ("dflash8", "dflash16", "dflash auto", *TREE_MODES)
+MAX_TREE_ROWS = max(32, SPEC_ROWS)
 PREFILL_CHUNK_SIZE = 2048
 
 
@@ -65,8 +67,8 @@ class MuseGlimmerConfig:
     stop_tokens: list = field(default_factory=lambda: [200001, 200008])
 
 
-def _shared_kv_state(batch, device):
-    position = torch.empty((SPEC_ROWS,), device=device, dtype=torch.int64)
+def _shared_kv_state(batch, device, pos_rows=None):
+    position = torch.empty((SPEC_ROWS if pos_rows is None else pos_rows,), device=device, dtype=torch.int64)
     seqlen = torch.empty((batch,), device=device, dtype=torch.int32)
     last_written = torch.empty((1,), device=device, dtype=torch.int64)
     return position, seqlen, last_written, {"step": None, "masks": {}, "slots": None, "tree": None}
@@ -455,10 +457,12 @@ class MuseGlimmerModel(nn.Module):
         return hidden, rope_matrix(self.compute_freqs_cis(positions, device))
 
     @staticmethod
-    def init_layer_caches(config, layers, batch, max_cache_len, device, execution_dtype, *, ring_extra=0, storage_device=None):
+    def init_layer_caches(config, layers, batch, max_cache_len, device, execution_dtype, *, ring_extra=0,
+                          storage_device=None, pos_rows=None):
         caches = []
         shared = {}
         kv_device = device if storage_device is None else storage_device
+        slot_rows = max(SPEC_ROWS, ring_extra, 0 if pos_rows is None else pos_rows)
         for layer in layers:
             window = layer.self_attn.sliding_window
             if window:
@@ -470,7 +474,7 @@ class MuseGlimmerModel(nn.Module):
                 cls = MuseFixedKV
                 geom = ("fixed", capacity, 0)
             if geom not in shared:
-                shared[geom] = _shared_kv_state(batch, device)
+                shared[geom] = _shared_kv_state(batch, device, pos_rows=slot_rows)
             pos, seqlen, last_written, tracker = shared[geom]
             shape = (batch, config.num_key_value_heads, capacity, config.head_dim)
             key = torch.zeros(shape, device=kv_device, dtype=execution_dtype)
@@ -481,8 +485,9 @@ class MuseGlimmerModel(nn.Module):
                 caches.append(cls(key, val, 0, pos, seqlen, last_written=last_written, tracker=tracker))
         return caches
 
-    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, *, ring_extra=0):
-        return self.init_layer_caches(self.config, self.layers, batch, max_cache_len, device, execution_dtype, ring_extra=ring_extra)
+    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, *, ring_extra=0, pos_rows=None):
+        return self.init_layer_caches(self.config, self.layers, batch, max_cache_len, device, execution_dtype,
+                                      ring_extra=ring_extra, pos_rows=pos_rows)
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None,
                 final_layer_norm_intermediate=True, dtype=None, position_ids=None, embeds_info=None,
@@ -492,10 +497,11 @@ class MuseGlimmerModel(nn.Module):
         past_len = self.get_past_len(past_key_values) if past_key_values is not None and len(past_key_values) > 0 else 0
         fixed_kv = past_key_values is not None and len(past_key_values) > 0 and isinstance(past_key_values[0], FixedKV)
         fixed_kv_decode = fixed_kv and past_len > 0 and seq_len == 1 and attention_mask is None
+        max_spec = past_key_values[0].position.shape[0] if fixed_kv else SPEC_ROWS
         spec_decode = (
             fixed_kv
             and past_len > 0
-            and 2 <= seq_len <= SPEC_ROWS
+            and 2 <= seq_len <= max_spec
             and attention_mask is None
             and all(kv.can_write_in_place(seq_len) for kv in past_key_values)
         )
@@ -609,6 +615,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         self.dflash = None
         self.generation_mode = False
         self.default_suffix_draft = False
+        self.default_suffix_min_draft_len = None
         self.default_ema_governor = False
         self.default_dflash_tree_branch_factor = 2
         self.default_dflash_tree_rows = None
@@ -662,14 +669,14 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             raise ValueError(f"The saved cache holds {capacity} tokens but this generation needs {needed}")
         return capacity
 
-    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, *, ring_extra=None, managed=None):
+    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, *, ring_extra=None, managed=None, pos_rows=None):
         default_managed, default_extra = self._kv_opts
         use_managed = default_managed if managed is None else managed
         extra = default_extra if ring_extra is None else ring_extra
         storage_device = "meta" if use_managed else None
         caches = self.model.init_layer_caches(
             self.model.config, self.model.layers, batch, max_cache_len, device, execution_dtype,
-            ring_extra=extra, storage_device=storage_device,
+            ring_extra=extra, storage_device=storage_device, pos_rows=pos_rows,
         )
         if use_managed:
             return KVCacheModel(caches)
@@ -726,6 +733,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         mtp = kwargs.pop("mtp", True)
         suffix_draft = kwargs.pop("suffix_draft", self.default_suffix_draft)
         suffix_min_match = kwargs.pop("suffix_min_match", 4)
+        suffix_min_draft_len = kwargs.pop("suffix_min_draft_len", self.default_suffix_min_draft_len)
         ema_governor = kwargs.pop("ema_governor", self.default_ema_governor)
         ema_min_tau = kwargs.pop("ema_min_tau", 1.5)
         ema_alpha = kwargs.pop("ema_alpha", 0.2)
@@ -738,8 +746,8 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             raise ValueError("This checkpoint has no DFlash drafter")
         if mtp == "dflash16" and SPEC_ROWS < 16:
             raise ValueError("DFlash M16 requires a backend with sixteen-row verification support")
-        if mtp == "dflash_tree" and dflash_tree_rows is not None and not (2 <= dflash_tree_rows <= SPEC_ROWS):
-            raise ValueError(f"dflash_tree_rows must be in [2, {SPEC_ROWS}], got {dflash_tree_rows}")
+        if mtp in TREE_MODES and dflash_tree_rows is not None and not (2 <= dflash_tree_rows <= MAX_TREE_ROWS):
+            raise ValueError(f"dflash_tree_rows must be in [2, {MAX_TREE_ROWS}], got {dflash_tree_rows}")
         if max_length <= 0:
             return []
         model_state = kwargs.get("model_state")
@@ -787,6 +795,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
                 model_state=model_state, drafter=drafter,
                 suffix_draft=suffix_draft, suffix_min_match=suffix_min_match,
+                suffix_min_draft_len=suffix_min_draft_len,
                 ema_governor=ema_governor, ema_min_tau=ema_min_tau, ema_alpha=ema_alpha,
                 ema_warmup=ema_warmup, ema_probe_interval=ema_probe_interval,
                 dflash_tree_branch_factor=dflash_tree_branch_factor,
@@ -803,8 +812,9 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
     def _generate_dflash(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
                          initial_tokens=(), prompt_tokens=(), execution_dtype=None, repetition_penalty=1.0,
                          presence_penalty=0.0, model_state=None, drafter=None, suffix_draft=False,
-                         suffix_min_match=4, ema_governor=False, ema_min_tau=1.5, ema_alpha=0.2,
-                         ema_warmup=8, ema_probe_interval=8, dflash_tree_branch_factor=2, dflash_tree_rows=None):
+                         suffix_min_match=4, suffix_min_draft_len=None, ema_governor=False, ema_min_tau=1.5,
+                         ema_alpha=0.2, ema_warmup=8, ema_probe_interval=8, dflash_tree_branch_factor=2,
+                         dflash_tree_rows=None):
         if max_length <= 0:
             return []
         device = embeds.device
@@ -816,20 +826,36 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
-        tree_mode = mtp == "dflash_tree"
-        if tree_mode:
-            capacity = dflash_tree_rows if dflash_tree_rows is not None else min(8, SPEC_ROWS)
+        tree_mode = mtp in TREE_MODES
+        drafter_cfg = getattr(drafter, "config", None)
+        drafter_dcfg = getattr(drafter_cfg, "dflash_config", None) if drafter_cfg is not None else None
+        drafter_block = int(drafter_dcfg.get("block_size", 16)) if isinstance(drafter_dcfg, dict) else min(16, getattr(drafter, "window", 16))
+        if mtp == "dflash_tree24":
+            capacity = 24
+            draft_rows = min(16, drafter_block)
+        elif mtp == "dflash_tree32":
+            capacity = 32
+            draft_rows = min(16, drafter_block)
+        elif mtp == "dflash_tree":
+            if dflash_tree_rows is not None:
+                capacity = int(dflash_tree_rows)
+            else:
+                capacity = 24 if drafter_block >= 16 else min(8, SPEC_ROWS)
+            draft_rows = min(capacity, drafter_block)
         else:
             capacity = 16 if mtp == "dflash16" else 8
+            draft_rows = capacity
         depth_adaptive = mtp == "dflash auto" and SPEC_ROWS >= 16
         verify_widths = (8, 16) if depth_adaptive else (capacity,)
+        draft_widths = (8, 16) if depth_adaptive else (draft_rows,)
         max_rows = 16 if depth_adaptive else max(8, capacity)
+        eff_suffix_min_draft = max(4, draft_rows // 2) if suffix_min_draft_len is None else max(1, int(suffix_min_draft_len))
 
         managed = model_state is not None
         state = model_state.metadata if managed else {}
         past_length = state.get("length", 0)
         has_saved_cache = "caches" in state
-        ring_extra = state.get("ring_extra", 0 if has_saved_cache else SPEC_ROWS)
+        ring_extra = state.get("ring_extra", 0 if has_saved_cache else max(SPEC_ROWS, max_rows))
         if ring_extra < max_rows and past_length + embeds.shape[1] + max_length + max_rows - 1 > cfg.sliding_window:
             raise ValueError(
                 f"The saved cache was created without speculative ring headroom (ring_extra={ring_extra}); "
@@ -839,7 +865,10 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         try:
             cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + max_rows - 1, state)
             generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
-            cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, ring_extra=ring_extra, managed=managed)
+            cache = self.init_kv_cache(
+                embeds.shape[0], cap, device, dt, ring_extra=ring_extra, managed=managed,
+                pos_rows=max(SPEC_ROWS, ring_extra, max_rows),
+            )
             if isinstance(cache, KVCacheModel):
                 cache = cache.load(model_state, device)
                 self.restore_generation_state(state, cache, generator)
@@ -886,9 +915,9 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 torch.full((embeds.shape[0], rows), drafter.mask_token_id, device=device, dtype=torch.long),
                 torch.empty((embeds.shape[0], rows, cfg.hidden_size), device=device, dtype=dt),
             )
-            for rows in verify_widths
+            for rows in draft_widths
         }
-        draft_cache, block_tokens, block_embeds = draft_states[capacity]
+        draft_cache, block_tokens, block_embeds = draft_states[draft_rows]
 
         lg0 = self.logits(x)[:, -1]
         pen_mask = torch.zeros((lg0.shape[-1],), device=device, dtype=torch.bool) if penalized else None
@@ -1026,34 +1055,37 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             rows = capacity
 
             # 1. Opt-in suffix copy-lookup fast path (skips drafter forward pass completely on hit).
+            # Always pads verify_tokens to full `rows` width so target verify stays inside the CUDA graph.
             if suffix_index is not None:
-                suffix_tokens, _match_len = suffix_index.lookup(rows - 1)
+                suffix_tokens, _match_len = suffix_index.lookup(rows - 1, min_draft=eff_suffix_min_draft)
                 if suffix_tokens:
                     set_tree(None)
-                    seq = 1 + len(suffix_tokens)
+                    valid_len = len(suffix_tokens)
                     verify_tokens[:, :1].copy_(nt_buf)
-                    verify_tokens[:, 1:seq].copy_(torch.tensor([suffix_tokens], device=device, dtype=torch.long))
-                    ev = self._embed_tokens(verify_tokens[:, :seq], dt)
+                    verify_tokens[:, 1:1 + valid_len].copy_(torch.tensor([suffix_tokens], device=device, dtype=torch.long))
+                    if 1 + valid_len < rows:
+                        verify_tokens[:, 1 + valid_len:rows].fill_(suffix_tokens[-1])
+                    ev = self._embed_tokens(verify_tokens, dt)
                     x, features, _ = self.model.forward(
                         None, embeds=ev, attention_mask=None, past_key_values=pkv,
-                        freqs_cis=freqs_at(pos, seq),
-                        decode_buffers=verify_buffers if seq == rows else None,
-                        graph_owners=graph_owners if seq == rows else None,
+                        freqs_cis=freqs_at(pos, rows),
+                        decode_buffers=verify_buffers,
+                        graph_owners=graph_owners,
                         **feature_args,
                     )
                     lg = verify_logits(x)
-                    toks = lg.argmax(dim=-1) if sampling is None and not penalized else verify_sample(lg, seq)
-                    vals = torch.cat((toks[0], verify_tokens[0, 1:seq])).tolist()
-                    t, dr = vals[:seq], vals[seq:]
+                    toks = lg.argmax(dim=-1) if sampling is None and not penalized else verify_sample(lg, rows)
+                    vals = torch.cat((toks[0, :valid_len + 1], verify_tokens[0, 1:1 + valid_len])).tolist()
+                    t, dr = vals[:valid_len + 1], vals[valid_len + 1:]
 
                     accepted_drafts = 0
-                    while accepted_drafts < seq - 1 and dr[accepted_drafts] == t[accepted_drafts]:
+                    while accepted_drafts < valid_len and dr[accepted_drafts] == t[accepted_drafts]:
                         accepted_drafts += 1
                     keep_rows = accepted_drafts + 1
                     commit = tuple(dr[:accepted_drafts]) + (t[accepted_drafts],)
-                    if keep_rows < seq:
+                    if keep_rows < rows:
                         for kv in pkv:
-                            kv.rollback(seq - keep_rows)
+                            kv.rollback(rows - keep_rows)
                     new_feats = features[:, :, :keep_rows].transpose(1, 2).flatten(2)
                     queue_context_append(new_feats)
                     nt_buf.copy_(toks[:, accepted_drafts:accepted_drafts + 1])
@@ -1093,10 +1125,11 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             block_tokens[:, :1].copy_(nt_buf)
             block_embeds.copy_(self._embed_tokens(block_tokens, dt))
             prefill = pos == prefill_end
-            use_exact_ctx = prefill or context_length > rows
-            feature_rows = context_length if use_exact_ctx else rows
-            if not use_exact_ctx and skipped_prev and context_length < rows:
-                context[:, context_length:rows].zero_()
+            d_rows = block_tokens.shape[1]
+            use_exact_ctx = prefill or context_length > d_rows
+            feature_rows = context_length if use_exact_ctx else d_rows
+            if not use_exact_ctx and skipped_prev and context_length < d_rows:
+                context[:, context_length:d_rows].zero_()
             draft_graph = use_graph and not prefill and not (skipped_prev and use_exact_ctx)
             skipped_prev = False
 

@@ -502,3 +502,36 @@ def test_async_context_committer_cpu_fallback():
     committer.submit(lambda: buf.fill_(3.0))
     committer.wait()
     assert torch.equal(buf, torch.full((4,), 3.0))
+
+
+@pytest.mark.parametrize("max_nodes", [24, 32])
+def test_candidate_selector_full_trunk_tree24_and_tree32(max_nodes):
+    """For max_nodes > block_size (24/32 on 16-row DFlash2), select_tree MUST preserve the
+    entire 16-node primary argmax trunk and spend remaining budget on valid alternate branches."""
+    from comfy.text_encoders.dflash import DraftTree
+
+    torch.manual_seed(2026)
+    selector = fill(CandidateSelector(config(), "cpu", torch.float32, comfy.ops.manual_cast))
+    hidden = torch.randn(1, 15, 32)
+    logits = torch.randn(1, 15, 40)
+    anchor = torch.tensor([[7]], dtype=torch.long)
+
+    chain_ref = selector(hidden, logits, anchor)
+    toks, parent = selector.select_tree(hidden, logits, anchor, max_nodes=max_nodes, branch_factor=2)
+    assert toks.shape == (1, max_nodes - 1)
+    assert len(parent) == max_nodes
+    assert parent[0] == -1
+    # Full 16-node primary trunk preserved verbatim at nodes 0..15.
+    assert parent[:16] == list(range(-1, 15))
+    assert torch.equal(toks[0, :15], chain_ref[0])
+    # All extra alternate branch nodes obey topological parent[r] < r.
+    assert all(0 <= parent[r] < r for r in range(16, max_nodes))
+    # DraftTree handles 24 (int32) and 32 (int64, no signed overflow on bit 31).
+    dt = DraftTree(parent, "cpu")
+    assert dt.mask.dtype == (torch.int64 if max_nodes > 31 else torch.int32)
+    for r in range(max_nodes):
+        a = r
+        while a >= 0:
+            assert dt.ancestor_bool[r, a].item()
+            assert (int(dt.mask[r].item()) >> a) & 1 == 1
+            a = parent[a]

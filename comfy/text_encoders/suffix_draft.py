@@ -42,16 +42,17 @@ class SuffixLookupIndex:
         for tok in tokens:
             self.append(tok)
 
-    def lookup(self, max_draft):
+    def lookup(self, max_draft, min_draft=1):
         """Return ``(draft_tokens, match_len)`` for the longest recent suffix match, or ``(None, 0)``.
 
-        Excludes the current tail position itself and requires at least one continuation
-        token strictly before the current end of ``self.tokens``.
+        Excludes the current tail position itself, requires at least ``min_draft`` continuation
+        tokens strictly before the current end of ``self.tokens``, and only increments ``hits`` /
+        ``tokens_drafted`` when a usable match meeting ``min_draft`` is returned.
         """
-        if max_draft <= 0:
+        if max_draft <= 0 or min_draft > max_draft:
             return None, 0
         n = len(self.tokens)
-        if n < self.min_match + 1:
+        if n < self.min_match + max(1, min_draft):
             return None, 0
 
         key = tuple(self.tokens[n - self.min_match:n])
@@ -63,11 +64,8 @@ class SuffixLookupIndex:
         best_len = 0
         # Walk newest-first so ties prefer the most recent occurrence.
         for cont_start in reversed(candidates):
-            # Must have at least 1 real continuation token before the current end (n).
-            if cont_start >= n:
-                continue
-            # Also exclude self-overlap where the key ends at the exact current tail.
-            if cont_start == n:
+            # Must have at least min_draft real continuation tokens before the current end (n).
+            if cont_start + max(1, min_draft) > n:
                 continue
             match_len = self.min_match
             max_back = min(self.max_context, n, cont_start)
@@ -87,7 +85,7 @@ class SuffixLookupIndex:
         # Cap continuation to tokens already observed prior to the current end (no self-copy loop).
         end = min(best_pos + max_draft, n)
         draft = self.tokens[best_pos:end]
-        if not draft:
+        if len(draft) < min_draft or not draft:
             return None, 0
         self.hits += 1
         self.tokens_drafted += len(draft)
