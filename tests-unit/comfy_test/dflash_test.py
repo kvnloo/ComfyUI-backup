@@ -431,3 +431,74 @@ def test_bundled_drafter_load_clip(monkeypatch, tmp_path, native_mtp, quantized)
     for key, value in state.items():
         assert actual[key].dtype == value.dtype and actual[key].shape == value.shape, key
         assert torch.equal(actual[key].view(torch.uint8), value.view(torch.uint8)), key
+
+
+def test_candidate_selector_bf16_under_fp32_execution():
+    """BF16 CandidateSelector codebooks cast cleanly to FP32 hidden dtype without bmm crash."""
+    selector = CandidateSelector(config(), "cpu", torch.bfloat16, comfy.ops.manual_cast)
+    fill(selector)
+    hidden = torch.randn(1, 7, 32, dtype=torch.float32)
+    logits = torch.randn(1, 7, 40, dtype=torch.float32)
+    anchor = torch.tensor([[3]], dtype=torch.long)
+
+    chain = selector(hidden, logits, anchor)
+    assert chain.shape == (1, 7)
+    assert chain.dtype == torch.long
+
+    tokens, parent = selector.select_tree(hidden, logits, anchor, max_nodes=8, branch_factor=2)
+    assert tokens.shape == (1, 7)
+    assert len(parent) == 8
+    assert parent[0] == -1
+    assert all(0 <= parent[r] < r for r in range(1, len(parent)))
+
+
+def test_candidate_selector_select_tree_and_draft_tree_topology():
+    from comfy.text_encoders.dflash import DraftTree
+
+    torch.manual_seed(123)
+    selector = fill(CandidateSelector(config(), "cpu", torch.float32, comfy.ops.manual_cast))
+    hidden = torch.randn(1, 7, 32)
+    logits = torch.randn(1, 7, 40)
+    anchor = torch.tensor([[5]], dtype=torch.long)
+
+    # branch_factor=1 matches CandidateSelector.forward chain token-for-token.
+    chain_ref = selector(hidden, logits, anchor)
+    tree_toks, tree_parent = selector.select_tree(hidden, logits, anchor, max_nodes=8, branch_factor=1)
+    assert tree_parent == list(range(-1, 7))
+    assert torch.equal(tree_toks, chain_ref)
+
+    # branch_factor=2 builds a valid topological branching tree preserving the root argmax child.
+    btoks, bparent = selector.select_tree(hidden, logits, anchor, max_nodes=8, branch_factor=2)
+    assert btoks.shape == (1, 7)
+    assert len(bparent) == 8
+    assert bparent[0] == -1
+    assert all(0 <= bparent[r] < r for r in range(1, 8))
+    root_children = [r for r in range(1, 8) if bparent[r] == 0]
+    assert btoks[0, root_children[0] - 1].item() == chain_ref[0, 0].item()
+
+    # DraftTree bitmask and positions match qwen35.VerifyTree on both chain and branching specs.
+    for spec in (tree_spec((1,) * 7), [[[], []], []], [[[], [], []], [], []]):
+        vt = VerifyTree(spec, 8, "cpu")
+        dt = DraftTree.from_spec(spec, 8, "cpu")
+        assert dt.parent == vt.parent
+        assert dt.depth == vt.depth
+        assert torch.equal(dt.mask, vt.mask)
+        assert torch.equal(dt.positions, vt.positions)
+        # In-place update preserves tensor addresses and bumps version.
+        mask_ptr, pos_ptr, anc_ptr = dt.mask.data_ptr(), dt.positions.data_ptr(), dt.ancestor_bool.data_ptr()
+        prev_ver = dt.version
+        dt.update_from_parents(list(range(-1, 7)))
+        assert dt.mask.data_ptr() == mask_ptr
+        assert dt.positions.data_ptr() == pos_ptr
+        assert dt.ancestor_bool.data_ptr() == anc_ptr
+        assert dt.version == prev_ver + 1
+
+
+def test_async_context_committer_cpu_fallback():
+    from comfy.text_encoders.dflash import AsyncContextCommitter
+
+    committer = AsyncContextCommitter("cpu")
+    buf = torch.zeros(4)
+    committer.submit(lambda: buf.fill_(3.0))
+    committer.wait()
+    assert torch.equal(buf, torch.full((4,), 3.0))

@@ -691,18 +691,32 @@ def test_muse_norm_reflects_copy_to_param_weight_patches():
         assert (out_after - out_before).abs().max().item() > 0.1
 
 
-def test_bf16_drafter_honors_fp32_compute_policy_without_crashing():
-    """P1 regression: BF16 drafter codebooks must not override FP32 policy on CPU or crash under execution_dtype=float32."""
+def test_bf16_drafter_honors_fp32_compute_policy_without_crashing(monkeypatch):
+    """BF16 drafter runs natively under FP32 execution (no target-only fallback) with exact greedy parity."""
     prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
     comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
     try:
         with torch.inference_mode():
             target, _ = _mini_model(torch.bfloat16, sliding_window=8, seed=606, with_dflash=True, dflash_window=16)
             embeds = target.get_input_embeddings()(torch.arange(5)[None]).float()
-            expected = target.generate(embeds.clone(), max_length=8, do_sample=False, execution_dtype=torch.float32, mtp=False)
-            # Default CPU policy (generate_dtype -> float32) and explicit float32 both fall back cleanly without bmm dtype error.
-            assert target.generate(embeds.clone(), max_length=8, do_sample=False, mtp="dflash8") == expected
-            assert target.generate(embeds.clone(), max_length=8, do_sample=False, execution_dtype=torch.float32, mtp="dflash8") == expected
+            expected = target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=False)
+
+            draft_calls = 0
+            orig_fwd = target.dflash.forward
+
+            def spy_fwd(*args, **kwargs):
+                nonlocal draft_calls
+                draft_calls += 1
+                return orig_fwd(*args, **kwargs)
+
+            monkeypatch.setattr(target.dflash, "forward", spy_fwd)
+            assert target.generate(embeds.clone(), max_length=10, do_sample=False, mtp="dflash8") == expected
+            assert draft_calls > 0
+            draft_calls = 0
+            assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp="dflash8") == expected
+            assert draft_calls > 0
+            # Also verify BF16 drafter works in FP32 tree mode.
+            assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp="dflash_tree") == expected
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
 
@@ -808,5 +822,238 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
             assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=False) == expected_base
             for mode in muse.DFLASH_MODES:
                 assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected_base
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("sliding_window,prefill_len", [
+    (64, 5),   # unwrapped MuseRingKV
+    (8, 10),   # already wrapped MuseRingKV
+    (8, 5),    # wraps mid-generation across tree compactions
+])
+@pytest.mark.parametrize("branch_case", ["off_chain_deep", "root_alt_branch", "mid_tree_diverge"])
+def test_dflash_tree_multi_branch_exact_parity_and_compaction(sliding_window, prefill_len, branch_case):
+    """Multi-branch tree verify commits ONLY the accepted non-chain root-to-leaf path,
+    compacts KV slots accurately across wrapped/unwrapped MuseRingKV, and matches mtp=False."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            model, cfg = _mini_model(torch.float32, sliding_window=sliding_window, seed=707)
+            ids = (torch.arange(prefill_len)[None] * 5 + 2) % cfg.vocab_size
+            embeds = model.get_input_embeddings()(ids).float()
+            settings = dict(do_sample=False, repetition_penalty=1.18, presence_penalty=0.3, execution_dtype=torch.float32)
+            expected = model.generate(embeds.clone(), max_length=26, mtp=False, **settings)
+
+            def wrong(tok):
+                return (tok + 1) % cfg.vocab_size
+
+            class ControlledTreeDraft:
+                window = 16
+                mask_token_id = cfg.vocab_size - 1
+                target_layers = [1, 3]
+
+                def init_cache(self, batch, device, dtype, block_size):
+                    return []
+
+                def forward_tree(self, x, context, pos, context_length, cache, head, anchor, enable_graph,
+                                 graph_owners=None, branch_factor=2, max_nodes=None):
+                    # Tree layout (8 nodes, parent[r] < r):
+                    #   0 (root) -> 1 (d1) -> 3 (d2) -> 5 (d3)
+                    #            -> 2 (d1) -> 4 (d2) -> 6 (d3) -> 7 (d4)
+                    parent = [-1, 0, 0, 1, 2, 3, 4, 6]
+                    start = pos - prefill_len + 1
+                    e = expected[start:start + 6] + [0] * 6
+                    toks = [0] * 7
+                    if branch_case == "root_alt_branch":
+                        # Primary child 1 is wrong; alternate branch 2->4->6->7 holds exact tokens!
+                        toks[0] = wrong(e[0])
+                        toks[1] = e[0]
+                        toks[2] = wrong(e[1])
+                        toks[3] = e[1]
+                        toks[4] = wrong(e[2])
+                        toks[5] = e[2]
+                        toks[6] = e[3]
+                    elif branch_case == "mid_tree_diverge":
+                        # Branch 2->4 matches depth 1..2, then diverges at depth 3 (node 6 wrong).
+                        toks[0] = wrong(e[0])
+                        toks[1] = e[0]
+                        toks[2] = wrong(e[1])
+                        toks[3] = e[1]
+                        toks[4] = wrong(e[2])
+                        toks[5] = wrong(e[2])
+                        toks[6] = e[3]
+                    else:
+                        # off_chain_deep: chain 1 matches e[0], sibling 3 wrong, alternate 2->4->6 matches differently.
+                        # Add a split at depth 2 off node 1: 0->1->3 (wrong), 0->1->4 (right)->6 (right)
+                        parent = [-1, 0, 0, 1, 1, 3, 4, 6]
+                        toks[0] = e[0]
+                        toks[1] = wrong(e[0])
+                        toks[2] = wrong(e[1])
+                        toks[3] = e[1]
+                        toks[4] = wrong(e[2])
+                        toks[5] = e[2]
+                        toks[6] = wrong(e[3])
+                    return torch.tensor([toks], device=x.device, dtype=torch.long), parent
+
+            model.dflash = ControlledTreeDraft()
+            actual = model.generate(embeds.clone(), max_length=26, mtp="dflash_tree", **settings)
+            assert actual == expected
+            # Stop-token truncation after non-chain commit must also match exactly.
+            stop = expected[10]
+            assert model.generate(embeds.clone(), max_length=26, stop_tokens=[stop], mtp="dflash_tree", **settings) == expected[:expected.index(stop) + 1]
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("sliding_window", [64, 8])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_real_dflash_tree_exact_parity_and_streaming(monkeypatch, sliding_window, sampled):
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        def draw(weights, num_samples, generator=None):
+            return ((weights.cumsum(-1) / weights.sum(-1, keepdim=True)) < 0.73).sum(-1, keepdim=True)
+
+        monkeypatch.setattr(torch, "multinomial", draw)
+        with torch.inference_mode():
+            model, cfg = _mini_model(torch.float32, sliding_window=sliding_window, seed=515, with_dflash=True, dflash_window=16)
+            embeds = model.get_input_embeddings()(torch.arange(10)[None] % cfg.vocab_size).float()
+            settings = dict(
+                do_sample=sampled, max_length=28, execution_dtype=torch.float32,
+                repetition_penalty=1.2, presence_penalty=0.4,
+                temperature=0.7, top_k=7, top_p=0.95, min_p=0.05,
+            )
+            expected = model.generate(embeds.clone(), mtp=False, **settings)
+            prefixes = []
+            with stream_generated_tokens(lambda ids: prefixes.append(ids.copy())):
+                actual = model.generate(embeds.clone(), mtp="dflash_tree", dflash_tree_branch_factor=2, **settings)
+            assert actual == expected
+            assert prefixes[-1] == expected
+            assert all(ids == expected[:len(ids)] for ids in prefixes)
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_suffix_copy_lookup_hits_rollback_and_draft_cache_consistency():
+    """Suffix lookup skips the drafter on hits, rolls back mismatches losslessly, and preserves
+    exact DFlash2 ring cache positions when drafter calls resume."""
+    from comfy.text_encoders.suffix_draft import SuffixLookupIndex
+
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            target, cfg = _mini_model(torch.float32, sliding_window=8, seed=812, with_dflash=True, dflash_window=16)
+            prompt_ids = [3, 7, 11, 13, 17, 19, 23, 29]
+            embeds = target.get_input_embeddings()(torch.tensor([prompt_ids])).float()
+            settings = dict(do_sample=False, execution_dtype=torch.float32, repetition_penalty=1.1, presence_penalty=0.2)
+            expected = target.generate(embeds.clone(), max_length=24, mtp=False, initial_tokens=prompt_ids, **settings)
+
+            # Seed suffix index with a long match matching the start of expected (triggers full copy hit)
+            # AND a second case with a mismatched continuation (triggers rollback + drafter resume).
+            sep = cfg.vocab_size - 1
+            suffix_idx = SuffixLookupIndex(min_match=4)
+            # Construct history ending in prompt_ids[-3:] + [expected[0]] followed by exact expected[1:8].
+            anchor_seq = prompt_ids[-3:] + [expected[0]]
+            suffix_idx.extend(anchor_seq + expected[1:8] + [sep] + anchor_seq)
+
+            draft_calls_with_suffix = []
+            orig_fwd = target.dflash.forward
+
+            def spy_fwd(x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners=None):
+                draft_calls_with_suffix.append((pos, context_length))
+                return orig_fwd(x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners)
+
+            target.dflash.forward = spy_fwd
+            actual = target.generate(
+                embeds.clone(), max_length=24, mtp="dflash8", initial_tokens=prompt_ids,
+                suffix_draft=suffix_idx, **settings,
+            )
+            assert actual == expected
+            assert suffix_idx.hits >= 1
+            # First step skipped drafter, so the first drafter call sees accumulated context_length > 1.
+            assert draft_calls_with_suffix[0][1] > 1
+
+            # Now test mismatch rollback: suffix predicts wrong tokens after matching anchor.
+            bad_suffix = SuffixLookupIndex(min_match=4)
+            bad_cont = [(t + 1) % cfg.vocab_size for t in expected[1:6]]
+            bad_suffix.extend(anchor_seq + bad_cont + [sep] + anchor_seq)
+            actual_bad = target.generate(
+                embeds.clone(), max_length=24, mtp="dflash8", initial_tokens=prompt_ids,
+                suffix_draft=bad_suffix, **settings,
+            )
+            assert actual_bad == expected
+            assert bad_suffix.hits >= 1
+
+            # Also verify suffix_draft works seamlessly with dflash_tree and wrapped RingKV.
+            tree_suffix = SuffixLookupIndex(min_match=4)
+            tree_suffix.extend(anchor_seq + expected[1:5] + [sep] + anchor_seq)
+            actual_tree = target.generate(
+                embeds.clone(), max_length=24, mtp="dflash_tree", initial_tokens=prompt_ids,
+                suffix_draft=tree_suffix, **settings,
+            )
+            assert actual_tree == expected
+            assert tree_suffix.hits >= 1
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_ema_break_even_governor_bypass_probe_and_exact_parity():
+    """EMA governor bypasses low-acceptance stretches, probes periodically, recovers when
+    acceptance rises, and preserves 100% bit-exact greedy parity throughout."""
+    from comfy.text_encoders.suffix_draft import BreakEvenGovernor
+
+    gov = BreakEvenGovernor(alpha=0.5, min_tau=1.5, warmup=3, probe_interval=4)
+    assert gov.should_draft()
+    for _ in range(3):
+        gov.record_draft_step(1)
+    assert gov.bypassing
+    assert gov.ema_tau == pytest.approx(1.0)
+    assert not gov.should_draft()
+    for _ in range(3):
+        gov.record_bypass_step()
+        assert not gov.should_draft()
+    gov.record_bypass_step()
+    assert gov.should_draft()  # probe step after probe_interval=4 bypass steps
+    gov.record_draft_step(4)
+    assert not gov.bypassing
+    assert gov.ema_tau > 1.5
+
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            target, cfg = _mini_model(torch.float32, sliding_window=8, seed=913)
+            embeds = target.get_input_embeddings()(torch.arange(6)[None]).float()
+            expected = target.generate(embeds.clone(), max_length=24, do_sample=False, execution_dtype=torch.float32, mtp=False)
+
+            calls = 0
+
+            class AlwaysRejectDraft:
+                window = 16
+                mask_token_id = 0
+                target_layers = [1, 3]
+
+                def init_cache(self, batch, device, dtype, block_size):
+                    return []
+
+                def __call__(self, x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners=None):
+                    nonlocal calls
+                    calls += 1
+                    idx = pos - embeds.shape[1] + 1
+                    bad = (expected[idx] + 1) % cfg.vocab_size
+                    return torch.full((1, x.shape[1] - 1), bad, device=x.device, dtype=torch.long)
+
+            target.dflash = AlwaysRejectDraft()
+            live_gov = BreakEvenGovernor(alpha=0.5, min_tau=1.5, warmup=3, probe_interval=4)
+            actual = target.generate(
+                embeds.clone(), max_length=24, do_sample=False, execution_dtype=torch.float32,
+                mtp="dflash8", ema_governor=live_gov,
+            )
+            assert actual == expected
+            assert live_gov.bypass_steps > 0
+            assert calls < 23  # bypassed most low-acceptance turns instead of drafting every step
+            assert live_gov.draft_steps == calls
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn

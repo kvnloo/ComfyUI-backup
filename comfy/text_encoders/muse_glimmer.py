@@ -18,8 +18,9 @@ import comfy.utils
 import comfy_kitchen
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_for_device
 from comfy.rmsnorm import rms_norm
-from comfy.text_encoders.dflash import DFlash
+from comfy.text_encoders.dflash import AsyncContextCommitter, DFlash, DraftTree
 from comfy.text_encoders.gemma4 import RingKV
+from comfy.text_encoders.suffix_draft import BreakEvenGovernor, SuffixLookupIndex
 from comfy.text_encoders.llama import (
     MLP,
     SPEC_ROWS,
@@ -39,7 +40,7 @@ from comfy.text_encoders.token_stream import report_generated_tokens
 from comfy.text_encoders.tokenizer import FastTokenizer
 
 
-DFLASH_MODES = ("dflash8", "dflash16", "dflash auto")
+DFLASH_MODES = ("dflash8", "dflash16", "dflash auto", "dflash_tree")
 PREFILL_CHUNK_SIZE = 2048
 
 
@@ -68,12 +69,16 @@ def _shared_kv_state(batch, device):
     position = torch.empty((SPEC_ROWS,), device=device, dtype=torch.int64)
     seqlen = torch.empty((batch,), device=device, dtype=torch.int32)
     last_written = torch.empty((1,), device=device, dtype=torch.int64)
-    return position, seqlen, last_written, {"step": None, "masks": {}, "slots": None}
+    return position, seqlen, last_written, {"step": None, "masks": {}, "slots": None, "tree": None}
+
+
+def _tree_step_key(tree):
+    return (None, 0) if tree is None else (id(tree), getattr(tree, "version", 0))
 
 
 @dataclass
 class MuseFixedKV(FixedKV):
-    """Global-attention fixed KV cache with CUDA-graphable M=1 and M=8/16 verify state."""
+    """Global-attention fixed KV cache with CUDA-graphable M=1, M=8/16, and tree verify state."""
     last_written: torch.Tensor = None
     tracker: dict = None
 
@@ -84,6 +89,15 @@ class MuseFixedKV(FixedKV):
     def rollback(self, discard=1):
         self.index -= discard
         self.tracker["step"] = None
+
+    def commit_path(self, base, path):
+        """Compact accepted tree rows ``path[1:]`` into contiguous slots ``base + 1 ..``."""
+        cap = self.key.shape[2]
+        for k, r in enumerate(path[1:], 1):
+            if r != k:
+                dst, src = (base + k) % cap, (base + r) % cap
+                self.key[:, :, dst] = self.key[:, :, src]
+                self.value[:, :, dst] = self.value[:, :, src]
 
     def can_write_in_place(self, seq_len):
         return self.index + seq_len <= self.key.shape[2]
@@ -102,13 +116,21 @@ class MuseFixedKV(FixedKV):
                 buf = torch.empty((1, 1, seq, cap), device=device, dtype=dtype)
                 t["masks"][mkey] = buf
         last = self.last_written
-        query_pos = last - torch.arange(seq - 1, -1, -1, device=device)
-        visible = t["slots"][None, :] <= query_pos[:, None]
+        tree = t.get("tree")
+        if tree is not None and seq > 1:
+            base = last - (seq - 1)
+            visible = t["slots"][None, :] < base
+            tree_ok = torch.zeros((seq, cap), device=device, dtype=torch.bool)
+            tree_ok.index_copy_(1, self.position[:seq], tree.ancestor_bool[:seq, :seq])
+            visible = visible | tree_ok
+        else:
+            query_pos = last - torch.arange(seq - 1, -1, -1, device=device)
+            visible = t["slots"][None, :] <= query_pos[:, None]
         buf.zero_().masked_fill_(~visible.view(1, 1, seq, cap), float("-inf"))
 
     def prepare(self, num_tokens, mask_dtype=None):
         t = self.tracker
-        step_key = (self.index, num_tokens, mask_dtype)
+        step_key = (self.index, num_tokens, mask_dtype, *_tree_step_key(t.get("tree")))
         if t["step"] == step_key:
             return
         t["step"] = step_key
@@ -129,12 +151,12 @@ class MuseFixedKV(FixedKV):
 
 @dataclass
 class MuseRingKV(RingKV):
-    """Sliding-window ring KV cache with exact rollback across wrap-around.
+    """Sliding-window ring KV cache with exact rollback & tree compaction across wrap-around.
 
     When allocated with capacity >= window + max_verify_tokens, writing up to
     max_verify_tokens speculative positions never overwrites any valid
     historical key in [past - window + 1 .. past - 1], so rolling back any
-    rejected tail preserves 100% exact KV state.
+    rejected tail (or compacting an accepted tree path) preserves 100% exact KV state.
     """
     window: int = 0
     last_written: torch.Tensor = None
@@ -147,6 +169,15 @@ class MuseRingKV(RingKV):
     def rollback(self, discard=1):
         self.index -= discard
         self.tracker["step"] = None
+
+    def commit_path(self, base, path):
+        """Compact accepted tree rows ``path[1:]`` into contiguous ring slots ``(base + k) % cap``."""
+        cap = self.key.shape[2]
+        for k, r in enumerate(path[1:], 1):
+            if r != k:
+                dst, src = (base + k) % cap, (base + r) % cap
+                self.key[:, :, dst] = self.key[:, :, src]
+                self.value[:, :, dst] = self.value[:, :, src]
 
     def can_write_in_place(self, seq_len):
         cap = self.key.shape[2]
@@ -166,18 +197,32 @@ class MuseRingKV(RingKV):
                 buf = torch.empty((1, 1, seq, cap), device=device, dtype=dtype)
                 t["masks"][mkey] = buf
         last = self.last_written
-        query_pos = last - torch.arange(seq - 1, -1, -1, device=device)
         slot_pos = last - (last - t["slots"]).remainder(cap)
-        visible = (
-            (slot_pos[None, :] >= 0)
-            & (slot_pos[None, :] <= query_pos[:, None])
-            & (slot_pos[None, :] > query_pos[:, None] - self.window)
-        )
+        tree = t.get("tree")
+        if tree is not None and seq > 1:
+            base = last - (seq - 1)
+            query_pos = base + tree.positions[0, :seq]
+            prefix_ok = (
+                (slot_pos[None, :] >= 0)
+                & (slot_pos[None, :] < base)
+                & (slot_pos[None, :] > query_pos[:, None] - self.window)
+            )
+            tree_in_win = tree.ancestor_bool[:seq, :seq] & (query_pos[None, :] > query_pos[:, None] - self.window)
+            tree_ok = torch.zeros((seq, cap), device=device, dtype=torch.bool)
+            tree_ok.index_copy_(1, self.position[:seq], tree_in_win)
+            visible = prefix_ok | tree_ok
+        else:
+            query_pos = last - torch.arange(seq - 1, -1, -1, device=device)
+            visible = (
+                (slot_pos[None, :] >= 0)
+                & (slot_pos[None, :] <= query_pos[:, None])
+                & (slot_pos[None, :] > query_pos[:, None] - self.window)
+            )
         buf.zero_().masked_fill_(~visible.view(1, 1, seq, cap), float("-inf"))
 
     def prepare(self, num_tokens, mask_dtype=None):
         t = self.tracker
-        step_key = (self.index, num_tokens, mask_dtype)
+        step_key = (self.index, num_tokens, mask_dtype, *_tree_step_key(t.get("tree")))
         if t["step"] == step_key:
             return
         t["step"] = step_key
@@ -669,26 +714,25 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             return result[0], inter, result[2]
         return result
 
-    @staticmethod
-    def _dflash_dtype_compatible(drafter, dt):
-        selector = getattr(drafter, "candidate_selector", None)
-        if selector is None:
-            return True
-        for attr in ("predecessor_codebook", "successor_codebook"):
-            mod = getattr(selector, attr, None)
-            weight = getattr(mod, "weight", None)
-            if isinstance(weight, torch.Tensor) and weight.dtype.is_floating_point and weight.dtype != dt:
-                return False
-        return True
-
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
                  min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
+        suffix_draft = kwargs.pop("suffix_draft", False)
+        suffix_min_match = kwargs.pop("suffix_min_match", 4)
+        ema_governor = kwargs.pop("ema_governor", False)
+        ema_min_tau = kwargs.pop("ema_min_tau", 1.5)
+        ema_alpha = kwargs.pop("ema_alpha", 0.2)
+        ema_warmup = kwargs.pop("ema_warmup", 8)
+        ema_probe_interval = kwargs.pop("ema_probe_interval", 8)
+        dflash_tree_branch_factor = kwargs.pop("dflash_tree_branch_factor", 2)
+        dflash_tree_rows = kwargs.pop("dflash_tree_rows", None)
         drafter = self.dflash if mtp in DFLASH_MODES else None
         if mtp in DFLASH_MODES and drafter is None:
             raise ValueError("This checkpoint has no DFlash drafter")
         if mtp == "dflash16" and SPEC_ROWS < 16:
             raise ValueError("DFlash M16 requires a backend with sixteen-row verification support")
+        if mtp == "dflash_tree" and dflash_tree_rows is not None and not (2 <= dflash_tree_rows <= SPEC_ROWS):
+            raise ValueError(f"dflash_tree_rows must be in [2, {SPEC_ROWS}], got {dflash_tree_rows}")
         if max_length <= 0:
             return []
         model_state = kwargs.get("model_state")
@@ -705,12 +749,10 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 state["penalty_tokens"] = merged_penalty
         batch_size = embeds.shape[0] if embeds is not None and embeds.ndim == 3 else 1
         execution_dtype = kwargs.get("execution_dtype")
-        dt = execution_dtype if execution_dtype is not None else (generate_dtype(embeds.device) if embeds is not None else None)
         dflash_ok = (
             drafter is not None
             and kwargs.get("initial_input_ids") is None
             and batch_size == 1
-            and (dt is None or self._dflash_dtype_compatible(drafter, dt))
         )
         try:
             if not dflash_ok:
@@ -732,10 +774,16 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 embeds, max_length, stop_tokens, mtp, sampling=sampling,
                 position_ids=kwargs.get("position_ids"),
                 initial_tokens=merged_penalty if merged_penalty is not None else initial_tokens,
+                prompt_tokens=initial_tokens,
                 execution_dtype=execution_dtype,
                 repetition_penalty=repetition_penalty,
                 presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
                 model_state=model_state, drafter=drafter,
+                suffix_draft=suffix_draft, suffix_min_match=suffix_min_match,
+                ema_governor=ema_governor, ema_min_tau=ema_min_tau, ema_alpha=ema_alpha,
+                ema_warmup=ema_warmup, ema_probe_interval=ema_probe_interval,
+                dflash_tree_branch_factor=dflash_tree_branch_factor,
+                dflash_tree_rows=dflash_tree_rows,
             )
         except Exception:
             if state is not None:
@@ -746,8 +794,10 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             raise
 
     def _generate_dflash(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
-                         initial_tokens=(), execution_dtype=None, repetition_penalty=1.0, presence_penalty=0.0,
-                         model_state=None, drafter=None):
+                         initial_tokens=(), prompt_tokens=(), execution_dtype=None, repetition_penalty=1.0,
+                         presence_penalty=0.0, model_state=None, drafter=None, suffix_draft=False,
+                         suffix_min_match=4, ema_governor=False, ema_min_tau=1.5, ema_alpha=0.2,
+                         ema_warmup=8, ema_probe_interval=8, dflash_tree_branch_factor=2, dflash_tree_rows=None):
         if max_length <= 0:
             return []
         device = embeds.device
@@ -759,7 +809,11 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
-        capacity = 16 if mtp == "dflash16" else 8
+        tree_mode = mtp == "dflash_tree"
+        if tree_mode:
+            capacity = dflash_tree_rows if dflash_tree_rows is not None else min(8, SPEC_ROWS)
+        else:
+            capacity = 16 if mtp == "dflash16" else 8
         depth_adaptive = mtp == "dflash auto" and SPEC_ROWS >= 16
         verify_widths = (8, 16) if depth_adaptive else (capacity,)
         max_rows = 16 if depth_adaptive else max(8, capacity)
@@ -811,8 +865,11 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             embeds, pkv, position_ids, intermediate_tail=drafter.window - 1, **feature_args
         )
 
-        context_length = min(features.shape[2], drafter.window - 1)
-        context = torch.empty((embeds.shape[0], max(max_rows, context_length), cfg.hidden_size * len(drafter.target_layers)), device=device, dtype=dt)
+        max_ctx = max(1, drafter.window - 1)
+        context_length = min(features.shape[2], max_ctx)
+        can_skip_drafter = bool(suffix_draft or ema_governor)
+        ctx_width = max(max_rows, max_ctx) if can_skip_drafter else max(max_rows, context_length)
+        context = torch.empty((embeds.shape[0], ctx_width, cfg.hidden_size * len(drafter.target_layers)), device=device, dtype=dt)
         context[:, :context_length].copy_(features[:, :, -context_length:].transpose(1, 2).flatten(2))
         del features
 
@@ -853,6 +910,27 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         pos = pkv[0].index
         prefill_end = past_length + embeds.shape[1]
 
+        suffix_index = None
+        if isinstance(suffix_draft, SuffixLookupIndex):
+            suffix_index = suffix_draft
+        elif suffix_draft:
+            suffix_index = SuffixLookupIndex(min_match=suffix_min_match)
+            if prompt_tokens:
+                suffix_index.extend(prompt_tokens)
+            suffix_index.append(ids[0])
+
+        governor = None
+        if isinstance(ema_governor, BreakEvenGovernor):
+            governor = ema_governor
+        elif ema_governor:
+            governor = BreakEvenGovernor(
+                alpha=ema_alpha, min_tau=ema_min_tau, warmup=ema_warmup, probe_interval=ema_probe_interval
+            )
+
+        ctx_committer = AsyncContextCommitter(device)
+        active_tree = None
+        skipped_prev = False
+
         progress = comfy.utils.ProgressBar(max_length)
         console = tqdm(total=max_length, desc="Generating tokens", initial=1)
 
@@ -879,13 +957,19 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         depth_hits = []
         visited_m16 = False
 
-        def verify_sample(lg, rows):
+        def set_tree(tree):
+            for kv in pkv:
+                kv.tracker["tree"] = tree
+
+        def verify_sample(lg, rows, tree=None):
             s = sampling
             row_logits = lg[0] if s is None else lg[0].float()
             if penalized:
                 mask = pen_mask.unsqueeze(0).repeat(rows, 1)
                 for r in range(1, rows):
-                    mask[r].copy_(mask[r - 1])
+                    p = r - 1 if tree is None else tree.parent[r]
+                    if p >= 0:
+                        mask[r].copy_(mask[p])
                     mask[r].index_fill_(0, verify_tokens[:, r], True)
                 row_logits = torch.where(mask, apply_penalty(row_logits, repetition_penalty, presence_penalty), row_logits)
             if s is None:
@@ -895,17 +979,187 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 1.0, [], generator,
             ).transpose(0, 1)
 
+        def queue_context_replace(new_feats):
+            nonlocal context_length
+            keep = new_feats.shape[1]
+            context_length = keep
+
+            def commit_fn():
+                context[:, :max_rows].zero_()
+                context[:, :keep].copy_(new_feats)
+
+            ctx_committer.submit(commit_fn)
+
+        def queue_context_append(new_feats):
+            nonlocal context_length
+            add = new_feats.shape[1]
+            prev = context_length
+            total = prev + add
+            if total <= max_ctx:
+                context_length = total
+
+                def commit_fn():
+                    context[:, prev:total].copy_(new_feats)
+            else:
+                keep_new = min(add, max_ctx)
+                keep_old = max_ctx - keep_new
+                context_length = max_ctx
+                tail = new_feats[:, -keep_new:]
+
+                def commit_fn():
+                    if keep_old > 0:
+                        tmp = context[:, prev - keep_old:prev].clone()
+                        context[:, :keep_old].copy_(tmp)
+                    context[:, keep_old:max_ctx].copy_(tail)
+
+            ctx_committer.submit(commit_fn)
+
         def step():
-            nonlocal pos, context_length
+            nonlocal pos, context_length, active_tree, skipped_prev
             rows = capacity
+
+            # 1. Opt-in suffix copy-lookup fast path (skips drafter forward pass completely on hit).
+            if suffix_index is not None:
+                suffix_tokens, _match_len = suffix_index.lookup(rows - 1)
+                if suffix_tokens:
+                    set_tree(None)
+                    seq = 1 + len(suffix_tokens)
+                    verify_tokens[:, :1].copy_(nt_buf)
+                    verify_tokens[:, 1:seq].copy_(torch.tensor([suffix_tokens], device=device, dtype=torch.long))
+                    ev = self._embed_tokens(verify_tokens[:, :seq], dt)
+                    x, features, _ = self.model.forward(
+                        None, embeds=ev, attention_mask=None, past_key_values=pkv,
+                        freqs_cis=freqs_at(pos, seq),
+                        decode_buffers=verify_buffers if seq == rows else None,
+                        graph_owners=graph_owners if seq == rows else None,
+                        **feature_args,
+                    )
+                    lg = verify_logits(x)
+                    toks = lg.argmax(dim=-1) if sampling is None and not penalized else verify_sample(lg, seq)
+                    vals = torch.cat((toks[0], verify_tokens[0, 1:seq])).tolist()
+                    t, dr = vals[:seq], vals[seq:]
+
+                    accepted_drafts = 0
+                    while accepted_drafts < seq - 1 and dr[accepted_drafts] == t[accepted_drafts]:
+                        accepted_drafts += 1
+                    keep_rows = accepted_drafts + 1
+                    commit = tuple(dr[:accepted_drafts]) + (t[accepted_drafts],)
+                    if keep_rows < seq:
+                        for kv in pkv:
+                            kv.rollback(seq - keep_rows)
+                    new_feats = features[:, :, :keep_rows].transpose(1, 2).flatten(2)
+                    queue_context_append(new_feats)
+                    nt_buf.copy_(toks[:, accepted_drafts:accepted_drafts + 1])
+                    if penalized:
+                        for r in range(1, keep_rows):
+                            pen_mask.index_fill_(0, verify_tokens[:, r], True)
+                        pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
+                    pos += keep_rows
+                    skipped_prev = True
+                    return commit
+
+            # 2. Opt-in EMA break-even governor bypass (M=1 target-only decode).
+            if governor is not None and not governor.should_draft():
+                set_tree(None)
+                ev = self._embed_tokens(nt_buf, dt)
+                x, features, _ = self.model.forward(
+                    None, embeds=ev, attention_mask=None, past_key_values=pkv,
+                    freqs_cis=freqs_at(pos, 1), decode_buffers=None,
+                    **feature_args,
+                )
+                lg = verify_logits(x)
+                toks = lg.argmax(dim=-1) if sampling is None and not penalized else verify_sample(lg, 1)
+                tok = int(toks[0, 0].item())
+                new_feats = features[:, :, :1].transpose(1, 2).flatten(2)
+                queue_context_append(new_feats)
+                nt_buf.copy_(toks[:, :1])
+                if penalized:
+                    pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
+                pos += 1
+                skipped_prev = True
+                governor.record_bypass_step()
+                return (tok,)
+
+            # 3. DFlash2 draft + target verify (multi-branch tree or linear chain).
+            ctx_committer.wait()
             verify_tokens[:, :1].copy_(nt_buf)
             block_tokens[:, :1].copy_(nt_buf)
             block_embeds.copy_(self._embed_tokens(block_tokens, dt))
             prefill = pos == prefill_end
-            feature_rows = context_length if prefill else rows
+            use_exact_ctx = prefill or context_length > rows
+            feature_rows = context_length if use_exact_ctx else rows
+            if not use_exact_ctx and skipped_prev and context_length < rows:
+                context[:, context_length:rows].zero_()
+            draft_graph = use_graph and not prefill and not (skipped_prev and use_exact_ctx)
+            skipped_prev = False
+
+            if tree_mode:
+                draft_toks, parent = drafter.forward_tree(
+                    block_embeds, context[:, :feature_rows], pos, context_length, draft_cache,
+                    head, nt_buf, enable_graph=draft_graph, graph_owners=graph_owners,
+                    branch_factor=dflash_tree_branch_factor, max_nodes=rows,
+                )
+                actual_rows = len(parent)
+                if active_tree is None or active_tree.rows != actual_rows:
+                    active_tree = DraftTree(parent, device)
+                else:
+                    active_tree.update_from_parents(parent)
+                set_tree(active_tree)
+                verify_tokens[:, 1:actual_rows].copy_(draft_toks)
+                ev = self._embed_tokens(verify_tokens[:, :actual_rows], dt)
+                verify_freqs = ftab.index_select(2, active_tree.positions[0, :actual_rows] + pos)
+                x, features, _ = self.model.forward(
+                    None, embeds=ev, attention_mask=None, past_key_values=pkv,
+                    freqs_cis=verify_freqs,
+                    decode_buffers=verify_buffers if actual_rows == rows else None,
+                    graph_owners=graph_owners if actual_rows == rows else None,
+                    **feature_args,
+                )
+                lg = verify_logits(x)
+                toks = lg.argmax(dim=-1) if sampling is None and not penalized else verify_sample(lg, actual_rows, tree=active_tree)
+                vals = torch.cat((toks[0], verify_tokens[0, 1:actual_rows])).tolist()
+                t, dr = vals[:actual_rows], vals[actual_rows:]
+
+                path = [0]
+                while True:
+                    cur = path[-1]
+                    nxt = next((c for c in active_tree.children[cur] if dr[c - 1] == t[cur]), None)
+                    if nxt is None:
+                        break
+                    path.append(nxt)
+                keep_rows = len(path)
+                last_node = path[-1]
+                on_chain = last_node == keep_rows - 1
+                commit = tuple(dr[r - 1] for r in path[1:]) + (t[last_node],)
+
+                if keep_rows < actual_rows:
+                    for kv in pkv:
+                        kv.rollback(actual_rows - keep_rows)
+                if not on_chain:
+                    for kv in pkv:
+                        with kv.cast(device):
+                            kv.commit_path(pos, path)
+
+                if on_chain:
+                    accepted_feats = features[:, :, :keep_rows]
+                else:
+                    path_idx = torch.tensor(path, device=device, dtype=torch.long)
+                    accepted_feats = features.index_select(2, path_idx)
+                queue_context_replace(accepted_feats.transpose(1, 2).flatten(2))
+                nt_buf.copy_(toks[:, last_node:last_node + 1])
+                if penalized:
+                    for r in path[1:]:
+                        pen_mask.index_fill_(0, verify_tokens[:, r], True)
+                    pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
+                pos += keep_rows
+                if governor is not None:
+                    governor.record_draft_step(keep_rows)
+                return commit
+
+            set_tree(None)
             verify_tokens[:, 1:].copy_(drafter(
                 block_embeds, context[:, :feature_rows], pos, context_length, draft_cache,
-                head, nt_buf, enable_graph=use_graph and not prefill, graph_owners=graph_owners,
+                head, nt_buf, enable_graph=draft_graph, graph_owners=graph_owners,
             ))
 
             ev = self._embed_tokens(verify_tokens, dt)
@@ -929,15 +1183,15 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 for kv in pkv:
                     kv.rollback(rows - keep_rows)
 
-            context_length = keep_rows
-            context[:, :max_rows].zero_()
-            context[:, :context_length].copy_(features[:, :, :context_length].transpose(1, 2).flatten(2))
+            queue_context_replace(features[:, :, :keep_rows].transpose(1, 2).flatten(2))
             nt_buf.copy_(toks[:, accepted_drafts:accepted_drafts + 1])
             if penalized:
                 for r in range(1, keep_rows):
                     pen_mask.index_fill_(0, verify_tokens[:, r], True)
                 pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
             pos += keep_rows
+            if governor is not None:
+                governor.record_draft_step(keep_rows)
             return commit
 
         try:
@@ -956,6 +1210,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                             next_rows = 8
                         depth_hits.clear()
                         if next_rows != capacity:
+                            ctx_committer.wait()
                             cached_end = pos - context_length
                             cached_positions = torch.arange(max(0, cached_end - drafter.window + 1), cached_end, device=device)
                             old_slots = cached_positions.remainder(drafter.window + capacity)
@@ -976,9 +1231,14 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                     for kv in pkv:
                         kv.rollback(accepted - len(commit))
                 ids.extend(commit)
+                if suffix_index is not None:
+                    suffix_index.extend(commit)
                 report_generated_tokens(ids)
                 update_progress(len(commit))
         finally:
+            ctx_committer.wait()
+            for kv in pkv:
+                kv.tracker["tree"] = None
             console.close()
             comfy.model_prefetch.cleanup_prefetch_queues()
         if isinstance(cache, KVCacheModel):
