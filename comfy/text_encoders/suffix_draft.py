@@ -1,4 +1,4 @@
-"""Online suffix copy-lookup drafter and EMA break-even speculation governor."""
+"""Online suffix copy-lookup drafter."""
 
 from collections import defaultdict, deque
 
@@ -90,59 +90,3 @@ class SuffixLookupIndex:
         self.hits += 1
         self.tokens_drafted += len(draft)
         return draft, best_len
-
-
-class BreakEvenGovernor:
-    """EMA break-even governor that bypasses drafting during low-acceptance stretches.
-
-    Tracks the exponential moving average ``ema_tau`` of accepted tokens per draft verify
-    step (including the bonus target token, so ``1 <= accepted_total <= verify_width``).
-    When ``ema_tau < min_tau`` after ``warmup`` draft steps, it bypasses drafting for
-    ``probe_interval`` single-token target steps before probing drafting again.
-    """
-
-    def __init__(self, alpha=0.2, min_tau=1.5, warmup=8, probe_interval=8):
-        if not (0.0 < alpha <= 1.0):
-            raise ValueError(f"alpha must be in (0, 1], got {alpha}")
-        if warmup < 0:
-            raise ValueError(f"warmup must be >= 0, got {warmup}")
-        if probe_interval < 1:
-            raise ValueError(f"probe_interval must be >= 1, got {probe_interval}")
-        self.alpha = float(alpha)
-        self.min_tau = float(min_tau)
-        self.warmup = int(warmup)
-        self.probe_interval = int(probe_interval)
-        self.ema_tau = None
-        self.draft_steps = 0
-        self.bypass_steps = 0
-        self._bypass_streak = 0
-        self._bypassing = False
-
-    @property
-    def bypassing(self):
-        return self._bypassing
-
-    def should_draft(self):
-        """Return True if this step should run speculative drafting, False for M=1 bypass."""
-        if not self._bypassing:
-            return True
-        return self._bypass_streak >= self.probe_interval
-
-    def record_draft_step(self, accepted_total):
-        """Update EMA with the number of committed tokens (draft matches + 1 target token)."""
-        val = float(accepted_total)
-        if self.ema_tau is None:
-            self.ema_tau = val
-        else:
-            self.ema_tau = (1.0 - self.alpha) * self.ema_tau + self.alpha * val
-        self.draft_steps += 1
-        self._bypass_streak = 0
-        if self.draft_steps >= self.warmup and self.ema_tau < self.min_tau:
-            self._bypassing = True
-        else:
-            self._bypassing = False
-
-    def record_bypass_step(self):
-        """Record one single-token target-only bypass step."""
-        self.bypass_steps += 1
-        self._bypass_streak += 1
