@@ -608,6 +608,10 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         self.dtype = dtype
         self.dflash = None
         self.generation_mode = False
+        self.default_suffix_draft = False
+        self.default_ema_governor = False
+        self.default_dflash_tree_branch_factor = 2
+        self.default_dflash_tree_rows = None
         self._kv_opts = (False, 0)
         if dflash_config is not None:
             dflash_config = dict(dflash_config)
@@ -720,15 +724,15 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
                  min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
-        suffix_draft = kwargs.pop("suffix_draft", False)
+        suffix_draft = kwargs.pop("suffix_draft", self.default_suffix_draft)
         suffix_min_match = kwargs.pop("suffix_min_match", 4)
-        ema_governor = kwargs.pop("ema_governor", False)
+        ema_governor = kwargs.pop("ema_governor", self.default_ema_governor)
         ema_min_tau = kwargs.pop("ema_min_tau", 1.5)
         ema_alpha = kwargs.pop("ema_alpha", 0.2)
         ema_warmup = kwargs.pop("ema_warmup", 8)
         ema_probe_interval = kwargs.pop("ema_probe_interval", 8)
-        dflash_tree_branch_factor = kwargs.pop("dflash_tree_branch_factor", 2)
-        dflash_tree_rows = kwargs.pop("dflash_tree_rows", None)
+        dflash_tree_branch_factor = kwargs.pop("dflash_tree_branch_factor", self.default_dflash_tree_branch_factor)
+        dflash_tree_rows = kwargs.pop("dflash_tree_rows", self.default_dflash_tree_rows)
         drafter = self.dflash if mtp in DFLASH_MODES else None
         if mtp in DFLASH_MODES and drafter is None:
             raise ValueError("This checkpoint has no DFlash drafter")
@@ -1139,9 +1143,24 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                     for kv in pkv:
                         kv.rollback(actual_rows - keep_rows)
                 if not on_chain:
-                    for kv in pkv:
-                        with kv.cast(device):
-                            kv.commit_path(pos, path)
+                    storages = tuple(kv.storage for kv in pkv if kv.storage is not None)
+                    if storages:
+                        queue = comfy.model_prefetch.make_prefetch_queue(
+                            [storages], device,
+                            {"prefetch_dynamic_vbars": self.model.prefetch_dynamic_vbars},
+                        )
+                        with contextlib.ExitStack() as casts:
+                            comfy.model_prefetch.prefetch_queue_pop(
+                                queue, device, storages,
+                                core=lambda: [casts.enter_context(kv.cast(device)) for kv in pkv],
+                            )
+                            for kv in pkv:
+                                kv.commit_path(pos, path)
+                        comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
+                    else:
+                        for kv in pkv:
+                            with kv.cast(device):
+                                kv.commit_path(pos, path)
 
                 if on_chain:
                     accepted_feats = features[:, :, :keep_rows]
