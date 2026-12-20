@@ -1329,3 +1329,39 @@ def test_centered_norm_folds_into_combined_linears_with_exact_parity(monkeypatch
                 assert len(centered) >= 2 * cfg.num_hidden_layers
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("sliding_window", [8, None])
+def test_muse_attention_normalize_matches_reference_and_kitchen_rms_rope(dtype, sliding_window):
+    import comfy_kitchen
+
+    torch.manual_seed(77)
+    cfg = _mini_config(sliding_window=8)
+    idx = 0 if sliding_window is not None else 3
+    attn = muse.MuseGlimmerAttention(cfg, index=idx, device="cpu", dtype=dtype, operations=comfy.ops.manual_cast)
+    q = torch.randn(1, cfg.num_attention_heads, 5, cfg.head_dim, dtype=dtype)
+    k = torch.randn(1, cfg.num_key_value_heads, 5, cfg.head_dim, dtype=dtype)
+    pos = torch.arange(5).unsqueeze(0)
+    freqs = llama.rope_matrix(llama.precompute_freqs_cis(cfg.head_dim, pos, cfg.rope_theta, device="cpu"))
+
+    ref_q = muse.rms_norm(q, eps=cfg.rms_norm_eps) * cfg.qk_scale_factor
+    ref_k = muse.rms_norm(k, eps=cfg.rms_norm_eps)
+    if sliding_window is not None:
+        ref_q, ref_k = llama.apply_rope(ref_q, ref_k, freqs)
+
+    got_q, got_k = attn.normalize(q.clone(), k.clone(), freqs)
+    # 1 BF16 ULP tolerance on magnitudes up to ~10 (exact fp32 q_scale avoids 3.87 -> 3.875 drift).
+    tol = 1e-5 if dtype == torch.float32 else 0.065
+    assert (got_q.float() - ref_q.float()).abs().max().item() < tol
+    assert (got_k.float() - ref_k.float()).abs().max().item() < tol
+
+    if sliding_window is not None:
+        q_scale, k_scale = attn._get_qk_scales(q.device, torch.float32)
+        assert q_scale.dtype == torch.float32 and k_scale.dtype == torch.float32
+        # Ensure k_scale stays 1.0 (never accidentally scaled by qk_scale_factor).
+        assert torch.all(k_scale == 1.0)
+        assert torch.allclose(q_scale, torch.full_like(q_scale, cfg.qk_scale_factor), atol=1e-6)
+        ck_q, ck_k = comfy_kitchen.rms_rope_split_half(q, k, freqs, q_scale, k_scale, epsilon=cfg.rms_norm_eps)
+        assert (ck_q.float() - ref_q.float()).abs().max().item() < tol
+        assert (ck_k.float() - ref_k.float()).abs().max().item() < tol

@@ -309,6 +309,19 @@ class MuseGlimmerAttention(nn.Module):
                            ("o_proj", config.hidden_size, inner)):
             setattr(self, name, operations.Linear(k, n, bias=False, device=device, dtype=dtype))
         self.combined_qkvg = comfy.ops.CombinedLinear((self.q_proj, self.k_proj, self.v_proj, self.gate_proj))
+        self._qk_scales = {}
+
+    def _get_qk_scales(self, device, dtype):
+        key = (device, dtype)
+        scales = self._qk_scales.get(key)
+        if scales is None:
+            with comfy.model_prefetch.pause_malloc_graph():
+                # Keep FP32 q_scale so 3.87 doesn't round to 3.875 in BF16 (rms_rope_gqa supports fp32_weights=True).
+                q_scale = torch.full((self.config.head_dim,), self.config.qk_scale_factor, device=device, dtype=torch.float32)
+                k_scale = torch.ones((self.config.head_dim,), device=device, dtype=torch.float32)
+            scales = (q_scale, k_scale)
+            self._qk_scales[key] = scales
+        return scales
 
     def project(self, x, norm=None):
         """QKV+gate projections of ``norm(x)``; ``norm`` folds into the combined linear's input quantizer."""
@@ -331,10 +344,21 @@ class MuseGlimmerAttention(nn.Module):
                 self.v_proj(x).view(shape).transpose(1, 2), self.gate_proj(x))
 
     def normalize(self, q, k, freqs_cis):
-        q = rms_norm(q, eps=self.config.rms_norm_eps) * self.config.qk_scale_factor
-        k = rms_norm(k, eps=self.config.rms_norm_eps)
+        q_scale, k_scale = self._get_qk_scales(q.device, torch.float32)
         if self.sliding_window is not None:
-            q, k = apply_rope(q, k, freqs_cis)
+            if (q.device.type == "cuda" and q.dtype in (torch.bfloat16, torch.float16)
+                    and hasattr(comfy_kitchen, "rms_rope_split_half")):
+                matrix = rope_matrix(freqs_cis)
+                if matrix.ndim == 5:
+                    matrix = matrix.unsqueeze(0)
+                return comfy_kitchen.rms_rope_split_half(
+                    q, k, matrix, q_scale, k_scale, epsilon=self.config.rms_norm_eps,
+                )
+            q = rms_norm(q.float(), q_scale, self.config.rms_norm_eps).to(q.dtype) if q.dtype != torch.float32 else rms_norm(q, q_scale, self.config.rms_norm_eps)
+            k = rms_norm(k, eps=self.config.rms_norm_eps)
+            return apply_rope(q, k, freqs_cis)
+        q = rms_norm(q.float(), q_scale, self.config.rms_norm_eps).to(q.dtype) if q.dtype != torch.float32 else rms_norm(q, q_scale, self.config.rms_norm_eps)
+        k = rms_norm(k, eps=self.config.rms_norm_eps)
         return q, k
 
     def attend(self, q, k, v, mask):
