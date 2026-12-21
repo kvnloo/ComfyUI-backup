@@ -1,8 +1,8 @@
 """Self-contained unit tests for Muse-Glimmer-1.5-30B text encoder, per-block graphs, and bundled DFlash2."""
 
 import dataclasses
+import importlib.util
 import json
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -924,133 +924,6 @@ def test_kitchen_gqa_spec_attention_exact_parity_global_and_unwrapped_ring(kitch
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
 
 
-def test_suffix_copy_lookup_hits_rollback_and_draft_cache_consistency():
-    """Suffix lookup skips the drafter on hits, rolls back mismatches losslessly, and preserves
-    exact DFlash2 ring cache positions when drafter calls resume."""
-    from comfy.text_encoders.suffix_draft import SuffixLookupIndex
-
-    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
-    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
-    try:
-        with torch.inference_mode():
-            target, cfg = _mini_model(torch.float32, sliding_window=8, seed=812, with_dflash=True, dflash_window=16)
-            prompt_ids = [3, 7, 11, 13, 17, 19, 23, 29]
-            embeds = target.get_input_embeddings()(torch.tensor([prompt_ids])).float()
-            settings = dict(do_sample=False, execution_dtype=torch.float32, repetition_penalty=1.1, presence_penalty=0.2)
-            expected = target.generate(embeds.clone(), max_length=24, mtp=False, initial_tokens=prompt_ids, **settings)
-
-            # Seed suffix index with a long match matching the start of expected (triggers full copy hit)
-            # AND a second case with a mismatched continuation (triggers rollback + drafter resume).
-            sep = cfg.vocab_size - 1
-            suffix_idx = SuffixLookupIndex(min_match=4)
-            # Construct history ending in prompt_ids[-3:] + [expected[0]] followed by exact expected[1:8].
-            anchor_seq = prompt_ids[-3:] + [expected[0]]
-            suffix_idx.extend(anchor_seq + expected[1:8] + [sep] + anchor_seq)
-
-            draft_calls_with_suffix = []
-            orig_fwd = target.dflash.forward
-
-            def spy_fwd(x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners=None):
-                draft_calls_with_suffix.append((pos, context_length))
-                return orig_fwd(x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners)
-
-            target.dflash.forward = spy_fwd
-            actual = target.generate(
-                embeds.clone(), max_length=24, mtp="dflash8", initial_tokens=prompt_ids,
-                suffix_draft=suffix_idx, **settings,
-            )
-            assert actual == expected
-            assert suffix_idx.hits >= 1
-            # First step skipped drafter, so the first drafter call sees accumulated context_length > 1.
-            assert draft_calls_with_suffix[0][1] > 1
-
-            # Now test mismatch rollback: suffix predicts wrong tokens after matching anchor.
-            bad_suffix = SuffixLookupIndex(min_match=4)
-            bad_cont = [(t + 1) % cfg.vocab_size for t in expected[1:6]]
-            bad_suffix.extend(anchor_seq + bad_cont + [sep] + anchor_seq)
-            actual_bad = target.generate(
-                embeds.clone(), max_length=24, mtp="dflash8", initial_tokens=prompt_ids,
-                suffix_draft=bad_suffix, **settings,
-            )
-            assert actual_bad == expected
-            assert bad_suffix.hits >= 1
-
-            # Verify default suffix_min_draft_len gating skips tiny 4-token hits under dflash16 (default min_draft=8).
-            # History has exactly 4 continuation tokens strictly before the end (cont_start=4, n=8).
-            short_suffix = SuffixLookupIndex(min_match=4)
-            short_suffix.extend(anchor_seq + anchor_seq)
-            actual_gated = target.generate(
-                embeds.clone(), max_length=24, mtp="dflash16", initial_tokens=prompt_ids,
-                suffix_draft=short_suffix, **settings,
-            )
-            assert actual_gated == expected
-            assert short_suffix.hits == 0
-
-            # Verify graph-resident padded suffix: partial match (valid_len=5 < rows-1=7) stays at full width=8
-            # with decode_buffers attached.
-            verify_shapes = []
-            orig_model_fwd = target.model.forward
-
-            def spy_model_fwd(*args, **kwargs):
-                emb = kwargs.get("embeds")
-                freqs = kwargs.get("freqs_cis")
-                pkv = kwargs.get("past_key_values")
-                if emb is not None and pkv is not None and pkv[0].index > 0 and emb.shape[1] > 1:
-                    verify_shapes.append((emb.shape[1], freqs.shape[2] if freqs is not None else None, kwargs.get("decode_buffers") is not None))
-                return orig_model_fwd(*args, **kwargs)
-
-            target.model.forward = spy_model_fwd
-            padded_suffix = SuffixLookupIndex(min_match=4)
-            # Exact valid_len=5 (< max_draft=7 for dflash8): cont_start=4, n=9.
-            padded_suffix.extend(anchor_seq + expected[1:2] + anchor_seq)
-            actual_padded = target.generate(
-                embeds.clone(), max_length=24, mtp="dflash8", initial_tokens=prompt_ids,
-                suffix_draft=padded_suffix, **settings,
-            )
-            assert actual_padded == expected
-            assert padded_suffix.hits >= 1
-            assert verify_shapes[0] == (8, 8, True)
-            assert padded_suffix.tokens_drafted == 5
-    finally:
-        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
-
-
-@pytest.mark.parametrize("mode", ["dflash8", "dflash16"])
-def test_suffix_draft_with_penalties_and_multiturn_state_resume(monkeypatch, tmp_path, mode):
-    """Opt-in suffix_draft + penalties preserves exact parity across ModelState save/resume."""
-    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
-    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
-    try:
-        monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
-        with torch.inference_mode():
-            target, cfg = _mini_model(torch.float32, sliding_window=8, seed=1313, with_dflash=True, dflash_window=16)
-            prompt_ids = [2, 4, 6, 8, 10, 12]
-            embeds = target.get_input_embeddings()(torch.tensor([prompt_ids])).float()
-            settings = dict(do_sample=False, execution_dtype=torch.float32, repetition_penalty=1.25, presence_penalty=0.35)
-            expected = target.generate(embeds.clone(), max_length=20, mtp=False, initial_tokens=prompt_ids, **settings)
-
-            path = str(tmp_path / f"suffix_{mode}.safetensors")
-            state = comfy.model_state.ModelState.open(path)
-            first = target.generate(
-                embeds.clone(), max_length=8, mtp=mode, initial_tokens=prompt_ids,
-                model_state=state, suffix_draft=True, suffix_min_draft_len=1, **settings,
-            )
-            state.flush()
-            state.save(path)
-
-            saved = comfy.model_state.ModelState.open(path, create="never")
-            pending = target.model.embed_tokens(torch.tensor([saved.metadata["pending"]]))
-            rest = target.generate(
-                pending, max_length=12, mtp=mode, initial_tokens=saved.metadata["pending"],
-                model_state=saved, position_ids=torch.tensor([[saved.metadata["position"]]]),
-                suffix_draft=True, suffix_min_draft_len=1, **settings,
-            )
-            saved.release()
-            assert first + rest == expected
-    finally:
-        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
-
-
 def test_muse_norm_cuda_dtype_dispatch_bf16_weight_with_fp32_fp16_input(monkeypatch):
     """P1 #3: MuseNorm promotes BF16 weight to FP32 for FP32 input, passes matching dtype directly,
     and falls back safely for mismatched pairs like FP16 input + BF16 weight."""
@@ -1165,3 +1038,127 @@ def test_muse_attention_normalize_matches_reference_and_kitchen_rms_rope(dtype, 
         ck_q, ck_k = comfy_kitchen.rms_rope_split_half(q, k, freqs, q_scale, k_scale, epsilon=cfg.rms_norm_eps)
         assert (ck_q.float() - ref_q.float()).abs().max().item() < tol
         assert (ck_k.float() - ref_k.float()).abs().max().item() < tol
+
+
+def test_suffix_draft_removed():
+    """Suffix lookup module and Muse caller plumbing are removed."""
+    assert importlib.util.find_spec("comfy.text_encoders.suffix_draft") is None
+    target, _ = _mini_model(torch.float32, sliding_window=8, seed=901, with_dflash=True)
+    assert not hasattr(target, "default_suffix_draft")
+    assert not hasattr(target, "default_suffix_min_draft_len")
+
+
+def test_muse_prefetch_reads_combined_and_omits_uncredited_caches():
+    target, _ = _mini_model(torch.float32, sliding_window=8, seed=902, with_dflash=False)
+    caches = target.model.init_kv_cache(1, 32, torch.device("cpu"), torch.float32)
+    for layer, kv in zip(target.model.layers, caches):
+        reads = layer.prefetch_reads(kv, seq_len=1)
+        # fp32 / CPU does not dispatch Kitchen flash_decode -> cache omitted from ring reads.
+        assert reads[0] is None
+        assert reads[1] is layer.self_attn.combined_qkvg
+        assert reads[2] is layer.self_attn.o_proj
+        assert reads[3] is layer.mlp.combined_gate_up
+        assert reads[4] is layer.mlp.down_proj
+
+
+def test_muse_prefetch_ring_m16_heterogeneous_global_swa_and_rollback(monkeypatch):
+    """Muse M=16 packed W4A8 + heterogeneous Global/SWA KV descriptors, rollback, and end scope."""
+    import comfy_kitchen
+    import comfy.model_prefetch as mp
+    from comfy.quant_ops import QuantizedTensor
+
+    cfg = muse.MuseGlimmerConfig(
+        hidden_size=256,
+        intermediate_size=256,
+        vocab_size=97,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        sliding_window=8,
+        stop_tokens=[],
+    )
+    target = muse.MuseGlimmer30B(dataclasses.asdict(cfg), torch.bfloat16, "cpu", comfy.ops.manual_cast)
+    monkeypatch.setattr(mp.ck, "prefetch_ring", dataclasses.make_dataclass("R", [], namespace={"CREDIT_KV": 1, "CREDIT_DELTA": 2, "SELF_CREDIT": 1})(), raising=False)
+    monkeypatch.setattr(comfy_kitchen, "flash_attention_decode_is_available", lambda dev: True)
+    monkeypatch.setattr(comfy_kitchen, "flash_attention_decode_gqa_is_available", lambda dev, dtype=None: True)
+    monkeypatch.setattr(comfy_kitchen.flash_attention, "causal_tree_mask", object(), raising=False)
+    monkeypatch.setattr(mp, "prefetch_ring_lookahead", lambda dev: (60 << 20, 16 << 20))
+
+    # Build 4 layers: indices 0,1,2 are SWA (sliding_window=8), index 3 is Global (sliding_window=None).
+    caches_m1 = target.model.init_kv_cache(1, 64, torch.device("cpu"), torch.bfloat16, ring_extra=0)
+    caches_spec = target.model.init_kv_cache(1, 64, torch.device("cpu"), torch.bfloat16, ring_extra=16, pos_rows=16)
+    for kv in caches_m1 + caches_spec:
+        kv.index = 6
+
+    # M=1 with cap == sliding_window: BOTH SWA (capped at 8) and Global (grows past 8) emit CREDIT_KV.
+    regions_m1, kv_rows_m1, kv_groups_m1, credits_m1 = mp._prefetch_ring_plan(target.model.layers, caches_m1, 1)
+    assert credits_m1 == 1 and len(kv_groups_m1) == 4
+    ring_m1 = mp.CompiledPrefetchRing(torch.device("cpu"), (0, 1, torch.device("cpu"), (60 << 20, 16 << 20)), regions_m1, kv_rows_m1, credits_m1, kv_groups=kv_groups_m1)
+    # Advance past sliding_window=8 (to index=12): SWA stays capped at 8 rows, Global grows to 13 rows!
+    for kv in caches_m1:
+        kv.index = 12
+    updates = [[size for _, size in caches_m1[ci].prefetch_regions(1)] for ci, _ in ring_m1.kv_groups]
+    assert ring_m1.refresh(updates) is True
+    elem = 2  # bf16
+    swa_bytes = 8 * cfg.head_dim * elem
+    glob_bytes = 13 * cfg.head_dim * elem
+    per_kv = 2 * cfg.num_key_value_heads
+    assert ring_m1.descriptors[:3 * per_kv, 1].tolist() == [swa_bytes] * (3 * per_kv)
+    assert ring_m1.descriptors[3 * per_kv:, 1].tolist() == [glob_bytes] * per_kv
+
+    # M=16 (DFlash16, oversized ring cap=24 > window=8): ONLY Global layer (index 3) emits CREDIT_KV;
+    # SWA layers omit KV from CREDIT_KV, and packed W4A8 weights ARE included at seq_len=16!
+    packed_w = QuantizedTensor.from_float(torch.randn(32, 256, dtype=torch.bfloat16), "AsymW4A8Int8Layout")
+    packed_w = QuantizedTensor(
+        packed_w._qdata, "AsymW4A8Int8Layout",
+        dataclasses.replace(packed_w._params, scale=packed_w._params.scale.new_empty(0), mma_packed=True),
+    )
+    for layer in target.model.layers:
+        layer.self_attn.combined_qkvg._v_weight = packed_w
+
+    regions_16, kv_rows_16, kv_groups_16, credits_16 = mp._prefetch_ring_plan(target.model.layers, caches_spec, 16)
+    assert credits_16 == 1
+    assert [ci for ci, _ in kv_groups_16] == [3]  # ONLY Global layer 3
+    # 4 layers * 1 packed combined_qkvg weight + 1 Global KV cache * (2 * kv_heads) regions.
+    assert len(regions_16) == 4 + per_kv
+    ring_16 = mp.CompiledPrefetchRing(torch.device("cpu"), (0, 16, torch.device("cpu"), (60 << 20, 16 << 20)), regions_16, kv_rows_16, credits_16, kv_groups=kv_groups_16)
+
+    # Simulate speculative verify + partial acceptance rollback on Global KV: index 6 -> +16 -> rollback 11 -> 11.
+    caches_spec[3].advance(16)
+    caches_spec[3].rollback(11)
+    assert caches_spec[3].index == 11
+    updates_16 = [[size for _, size in caches_spec[ci].prefetch_regions(16)] for ci, _ in ring_16.kv_groups]
+    assert ring_16.refresh(updates_16) is True
+    expected_glob_16 = (11 + 16) * cfg.head_dim * elem
+    assert ring_16.descriptors[ring_16.kv_rows, 1].tolist() == [expected_glob_16] * per_kv
+
+    # Managed DynamicVRAM KVCacheModel: meta key/value fails closed (returns None) until resident,
+    # rejects paged-out slots (_v_signature=None), and resolves valid resident WritableWeight._v_weight!
+    for cap in (64, 8192, 16384):
+        managed = target.init_kv_cache(1, cap, torch.device("cpu"), torch.bfloat16, ring_extra=16, managed=True, pos_rows=16)
+        gkv = managed.caches[3]
+        gkv.index = cap - 24
+        assert gkv.key.device.type == "meta"
+        assert gkv.prefetch_regions(16) is None
+        real_k = torch.zeros(gkv.key.shape, dtype=torch.bfloat16)
+        real_v = torch.zeros(gkv.value.shape, dtype=torch.bfloat16)
+        gkv.storage["key"]._v_weight = real_k
+        gkv.storage["value"]._v_weight = real_v
+        # Simulate VBAR-backed pageout (_v_signature cleared while _v_weight retained) -> fails closed.
+        gkv.storage["key"]._v = "v_k"
+        gkv.storage["key"]._v_signature = None
+        assert gkv.prefetch_regions(16) is None
+        # Restore valid residency signature -> resolves exact byte sizes across 8K/16K capacities and rollback.
+        gkv.storage["key"]._v_signature = "sig_k"
+        gkv.storage["value"]._v = "v_v"
+        gkv.storage["value"]._v_signature = "sig_v"
+        regs = gkv.prefetch_regions(16, device=torch.device("cpu"))
+        expected_rows = min(gkv.index + 16, cap)
+        assert regs[0] == (real_k[0, 0].data_ptr(), expected_rows * cfg.head_dim * elem)
+        assert regs[cfg.num_key_value_heads] == (real_v[0, 0].data_ptr(), expected_rows * cfg.head_dim * elem)
+        gkv.advance(16)
+        gkv.rollback(11)
+        regs_rb = gkv.prefetch_regions(16, device=torch.device("cpu"))
+        expected_rb_rows = min(gkv.index + 16, cap)
+        assert regs_rb[0] == (real_k[0, 0].data_ptr(), expected_rb_rows * cfg.head_dim * elem)

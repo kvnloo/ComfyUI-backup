@@ -20,7 +20,6 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention
 from comfy.rmsnorm import rms_norm
 from comfy.text_encoders.dflash import DFlash, gqa_folded_attention
 from comfy.text_encoders.gemma4 import RingKV
-from comfy.text_encoders.suffix_draft import SuffixLookupIndex
 from comfy.text_encoders.llama import (
     MLP,
     SPEC_ROWS,
@@ -28,6 +27,7 @@ from comfy.text_encoders.llama import (
     BaseLlama,
     FixedKV,
     KVCacheModel,
+    _kv_head_regions,
     apply_penalty,
     apply_rope,
     generate_dtype,
@@ -95,6 +95,29 @@ class MuseFixedKV(FixedKV):
     """Global-attention fixed KV cache with CUDA-graphable M=1 and M=8/16 verify state."""
     last_written: torch.Tensor = None
     tracker: dict = None
+    # Global layers dispatch flash_attention_decode (M=1) or flash_attention_decode_gqa (M=2..32),
+    # both of which credit the prefetch ring for the live prefix + speculative rows.
+    prefetch_credit = "kv"
+
+    def prefetch_region_state(self, seq_len, device=None):
+        """O(1) KV descriptor metadata `(key_ptr, val_ptr, num_regions, row_bytes, strides)`."""
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None:
+            return None
+        rows = min(self.index + seq_len, key.shape[2])
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        nreg = key.shape[0] * key.shape[1] + value.shape[0] * value.shape[1]
+        return (key.data_ptr(), value.data_ptr(), nreg, row_bytes, (key.stride(), value.stride()))
+
+    def prefetch_regions(self, seq_len, device=None):
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None:
+            return None
+        rows = min(self.index + seq_len, key.shape[2])
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        return _kv_head_regions(key, value, row_bytes, rows=rows)
 
     def restore_state(self, state):
         super().restore_state(state)
@@ -158,6 +181,34 @@ class MuseRingKV(RingKV):
     window: int = 0
     last_written: torch.Tensor = None
     tracker: dict = None
+    # M=1 with cap <= sliding_window dispatches flash_attention_decode (CREDIT_KV).
+    # M>1 (DFlash8/16) or oversized rings (cap > window) run gqa_folded_attention / masked SDPA
+    # which do not credit the ring -> prefetch_regions() omits them cleanly.
+    prefetch_credit = "kv"
+
+    def prefetch_region_state(self, seq_len, device=None):
+        """O(1) ring-KV descriptor metadata `(key_ptr, val_ptr, num_regions, row_bytes, strides)`."""
+        if seq_len != 1 or self.key.shape[2] > self.window:
+            return ()
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None:
+            return None
+        rows = min(self.index + 1, key.shape[2])
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        nreg = key.shape[0] * key.shape[1] + value.shape[0] * value.shape[1]
+        return (key.data_ptr(), value.data_ptr(), nreg, row_bytes, (key.stride(), value.stride()))
+
+    def prefetch_regions(self, seq_len, device=None):
+        if seq_len != 1 or self.key.shape[2] > self.window:
+            return []
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None:
+            return None
+        rows = min(self.index + 1, key.shape[2])
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        return _kv_head_regions(key, value, row_bytes, rows=rows)
 
     def restore_state(self, state):
         super().restore_state(state)
@@ -381,6 +432,23 @@ class MuseGlimmerAttention(nn.Module):
             return False
         return comfy_kitchen.flash_attention_decode_is_available(x.device)
 
+    def kernel_attend(self, cache, seq_len):
+        """Whether the dispatched graphed decode kernel credits CREDIT_KV for `cache`."""
+        if cache is None or self.comfy_attention.method is not None or cache.key.dtype != torch.bfloat16:
+            return False
+        dev = cache.position.device
+        if seq_len == 1:
+            if isinstance(cache, RingKV) and cache.key.shape[2] > self.sliding_window:
+                return False
+            return comfy_kitchen.flash_attention_decode_is_available(dev)
+        if seq_len <= 32 and self.sliding_window is None:
+            if self.config.head_dim not in (128, 256):
+                return False
+            if getattr(getattr(comfy_kitchen, "flash_attention", None), "causal_tree_mask", None) is None:
+                return False
+            return comfy_kitchen.flash_attention_decode_gqa_is_available(dev, cache.key.dtype)
+        return False
+
     def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False, norm=None):
         batch_size, length, _ = x.shape
         q, k, v, gate = self.project(x, norm)
@@ -485,6 +553,16 @@ class MuseGlimmerLayer(nn.Module):
             x = x + self.post_feedforward_layernorm(self.mlp(x, norm=self.pre_feedforward_layernorm))
         return x, present_kv
 
+    def prefetch_reads(self, kv, seq_len=1):
+        # Attention cache (only when the dispatched decode kernel credits CREDIT_KV) followed by
+        # dense weights in decode read order.
+        a = self.self_attn
+        m = self.mlp
+        reads = [kv if a.kernel_attend(kv, seq_len) else None, a.combined_qkvg, a.o_proj]
+        reads += [m.gate_up_proj] if m.merged_mlp else [m.combined_gate_up]
+        reads.append(m.down_proj)
+        return reads
+
 
 class MuseGlimmerModel(nn.Module):
     fixed_kv = True
@@ -571,6 +649,7 @@ class MuseGlimmerModel(nn.Module):
 
         enable_graph = self.graph_dynamic_vbar_blocks and (fixed_kv_decode or spec_decode)
         if enable_graph:
+            comfy.model_prefetch.prefetch_ring_begin(self.layers, x.device, seq_len, past_key_values)
             if decode_buffers is None:
                 x = x.clone()
                 freqs_cis = rope_matrix(freqs_cis)
@@ -643,6 +722,8 @@ class MuseGlimmerModel(nn.Module):
                 intermediate = x.clone()
 
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
+        if enable_graph:
+            comfy.model_prefetch.prefetch_ring_end(x.device)
 
         if all_intermediate is not None and only_layers is not None and len(self.layers) in only_layers:
             with comfy.model_prefetch.pause_malloc_graph():
@@ -672,8 +753,6 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         self.dtype = dtype
         self.dflash = None
         self.generation_mode = False
-        self.default_suffix_draft = False
-        self.default_suffix_min_draft_len = None
         self._kv_opts = (False, 0)
         if dflash_config is not None:
             dflash_config = dict(dflash_config)
@@ -786,9 +865,6 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
                  min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
-        suffix_draft = kwargs.pop("suffix_draft", self.default_suffix_draft)
-        suffix_min_match = kwargs.pop("suffix_min_match", 4)
-        suffix_min_draft_len = kwargs.pop("suffix_min_draft_len", self.default_suffix_min_draft_len)
         drafter = self.dflash if mtp in DFLASH_MODES else None
         if mtp in DFLASH_MODES and drafter is None:
             raise ValueError("This checkpoint has no DFlash drafter")
@@ -835,13 +911,10 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 embeds, max_length, stop_tokens, mtp, sampling=sampling,
                 position_ids=kwargs.get("position_ids"),
                 initial_tokens=merged_penalty if merged_penalty is not None else initial_tokens,
-                prompt_tokens=initial_tokens,
                 execution_dtype=execution_dtype,
                 repetition_penalty=repetition_penalty,
                 presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
                 model_state=model_state, drafter=drafter,
-                suffix_draft=suffix_draft, suffix_min_match=suffix_min_match,
-                suffix_min_draft_len=suffix_min_draft_len,
             )
         except Exception:
             if state is not None:
@@ -852,9 +925,8 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             raise
 
     def _generate_dflash(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
-                         initial_tokens=(), prompt_tokens=(), execution_dtype=None, repetition_penalty=1.0,
-                         presence_penalty=0.0, model_state=None, drafter=None, suffix_draft=False,
-                         suffix_min_match=4, suffix_min_draft_len=None):
+                         initial_tokens=(), execution_dtype=None, repetition_penalty=1.0,
+                         presence_penalty=0.0, model_state=None, drafter=None):
         if max_length <= 0:
             return []
         device = embeds.device
@@ -870,7 +942,6 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         depth_adaptive = mtp == "dflash auto" and MUSE_SPEC_ROWS >= 16
         verify_widths = (8, 16) if depth_adaptive else (capacity,)
         max_rows = 16 if depth_adaptive else max(8, capacity)
-        eff_suffix_min_draft = max(4, capacity // 2) if suffix_min_draft_len is None else max(1, int(suffix_min_draft_len))
 
         managed = model_state is not None
         state = model_state.metadata if managed else {}
@@ -924,7 +995,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
 
         max_ctx = max(1, drafter.window - 1)
         context_length = min(features.shape[2], max_ctx)
-        ctx_width = max(max_rows, max_ctx) if suffix_draft else max(max_rows, context_length)
+        ctx_width = max(max_rows, context_length)
         context = torch.empty((embeds.shape[0], ctx_width, cfg.hidden_size * len(drafter.target_layers)), device=device, dtype=dt)
         context[:, :context_length].copy_(features[:, :, -context_length:].transpose(1, 2).flatten(2))
         del features
@@ -965,17 +1036,6 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
         pos = pkv[0].index
         prefill_end = past_length + embeds.shape[1]
-
-        suffix_index = None
-        if isinstance(suffix_draft, SuffixLookupIndex):
-            suffix_index = suffix_draft
-        elif suffix_draft:
-            suffix_index = SuffixLookupIndex(min_match=suffix_min_match)
-            if prompt_tokens:
-                suffix_index.extend(prompt_tokens)
-            suffix_index.append(ids[0])
-
-        skipped_prev = False
 
         progress = comfy.utils.ProgressBar(max_length)
         console = tqdm(total=max_length, desc="Generating tokens", initial=1)
@@ -1026,60 +1086,25 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             context[:, :max_rows].zero_()
             context[:, :keep].copy_(new_feats)
 
-        def context_append(new_feats):
-            nonlocal context_length
-            add = new_feats.shape[1]
-            prev = context_length
-            total = prev + add
-            if total <= max_ctx:
-                context_length = total
-                context[:, prev:total].copy_(new_feats)
-            else:
-                keep_new = min(add, max_ctx)
-                keep_old = max_ctx - keep_new
-                context_length = max_ctx
-                if keep_old > 0:
-                    tmp = context[:, prev - keep_old:prev].clone()
-                    context[:, :keep_old].copy_(tmp)
-                context[:, keep_old:max_ctx].copy_(new_feats[:, -keep_new:])
-
         def step():
-            nonlocal pos, context_length, skipped_prev
+            nonlocal pos, context_length
             rows = capacity
-
-            # 1. Opt-in suffix copy-lookup fast path (skips drafter forward pass completely on hit).
-            # Always pads verify_tokens to full `rows` width so target verify stays inside the CUDA graph.
             valid_len = rows - 1
-            used_suffix = False
-            if suffix_index is not None:
-                min_draft = max(4, rows // 2) if suffix_min_draft_len is None else eff_suffix_min_draft
-                suffix_tokens, _match_len = suffix_index.lookup(rows - 1, min_draft=min_draft)
-                if suffix_tokens:
-                    used_suffix = True
-                    valid_len = len(suffix_tokens)
-                    verify_tokens[:, :1].copy_(nt_buf)
-                    verify_tokens[:, 1:1 + valid_len].copy_(torch.tensor([suffix_tokens], device=device, dtype=torch.long))
-                    if 1 + valid_len < rows:
-                        verify_tokens[:, 1 + valid_len:rows].fill_(suffix_tokens[-1])
 
-            # 2. DFlash2 draft when suffix lookup did not hit.
-            if not used_suffix:
-                verify_tokens[:, :1].copy_(nt_buf)
-                block_tokens[:, :1].copy_(nt_buf)
-                block_embeds.copy_(self._embed_tokens(block_tokens, dt))
-                prefill = pos == prefill_end
-                use_exact_ctx = prefill or context_length > rows
-                feature_rows = context_length if use_exact_ctx else rows
-                if not use_exact_ctx and skipped_prev and context_length < rows:
-                    context[:, context_length:rows].zero_()
-                draft_graph = use_graph and not prefill and not (skipped_prev and use_exact_ctx)
-                skipped_prev = False
-                verify_tokens[:, 1:].copy_(drafter(
-                    block_embeds, context[:, :feature_rows], pos, context_length, draft_cache,
-                    head, nt_buf, enable_graph=draft_graph, graph_owners=graph_owners,
-                ))
+            # 1. DFlash2 draft.
+            verify_tokens[:, :1].copy_(nt_buf)
+            block_tokens[:, :1].copy_(nt_buf)
+            block_embeds.copy_(self._embed_tokens(block_tokens, dt))
+            prefill = pos == prefill_end
+            use_exact_ctx = prefill or context_length > rows
+            feature_rows = context_length if use_exact_ctx else rows
+            draft_graph = use_graph and not prefill
+            verify_tokens[:, 1:].copy_(drafter(
+                block_embeds, context[:, :feature_rows], pos, context_length, draft_cache,
+                head, nt_buf, enable_graph=draft_graph, graph_owners=graph_owners,
+            ))
 
-            # 3. Single shared graph-resident target verify path (chain width = `rows`).
+            # 2. Single shared graph-resident target verify path (chain width = `rows`).
             ev = self._embed_tokens(verify_tokens, dt)
             x, features, _ = self.model.forward(
                 None, embeds=ev, attention_mask=None, past_key_values=pkv,
@@ -1102,11 +1127,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                     kv.rollback(rows - keep_rows)
 
             new_feats = features[:, :, :keep_rows].transpose(1, 2).flatten(2)
-            if used_suffix:
-                context_append(new_feats)
-                skipped_prev = True
-            else:
-                context_replace(new_feats)
+            context_replace(new_feats)
             nt_buf.copy_(toks[:, accepted_drafts:accepted_drafts + 1])
             if penalized:
                 for r in range(1, keep_rows):
@@ -1151,8 +1172,6 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                     for kv in pkv:
                         kv.rollback(accepted - len(commit))
                 ids.extend(commit)
-                if suffix_index is not None:
-                    suffix_index.extend(commit)
                 report_generated_tokens(ids)
                 update_progress(len(commit))
         finally:
